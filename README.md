@@ -1,3 +1,6 @@
+<h1>NOTE: Not perfect due to lack of GPU power</h1>
+
+<hr>
 # AI Face Camera 0.1.6
 
 ## Windows downloads
