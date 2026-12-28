@@ -3,6 +3,8 @@
 <hr>
 # AI Face Camera 0.1.6
 
+note: This application is fully built by AI
+
 ## Windows downloads
 
 | Version | Highlights | Download |
