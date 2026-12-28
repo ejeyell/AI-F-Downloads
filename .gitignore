@@ -1,0 +1,18 @@
+.venv/
+/AI Face Camera.lnk
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.onnx
+*.npy
+*.npz
+*.part
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.bmp
+*.mp4
+*.avi
+.setup/

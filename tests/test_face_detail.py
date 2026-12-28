@@ -1,0 +1,98 @@
+"""Regression checks for live expressions, with no webcam or model files."""
+
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from face_swap import (
+    BROWS, EYES, INNER_LIPS, IRISES, NOSE, OUTER_LIPS, OUTLINE, FaceEngine,
+    _face_opacity, _fine_detail, _gaze, _sampling_map, expression_points,
+)
+from synthesis import Prediction
+from tracking import Pose
+
+
+def landmarks() -> np.ndarray:
+    """Synthetic 200 px face with open eyes and a closed mouth."""
+    points = np.full((478, 2), 100, np.float32)
+
+    def ellipse(ids, x, y, rx, ry):
+        angles = np.arange(len(ids)) * (2 * np.pi / len(ids))
+        points[ids] = np.column_stack((x - rx * np.cos(angles), y - ry * np.sin(angles)))
+
+    ellipse(OUTLINE, 100, 100, 90, 76)
+    points[OUTLINE] = points[OUTLINE, ::-1]
+    points[BROWS, 0] = np.linspace(40, 160, len(BROWS))
+    points[BROWS, 1] = 54
+    for x, eye, iris in zip([66, 134], EYES, IRISES):
+        ellipse(eye, x, 76, 20, 6)
+        points[iris] = [x, 76]
+    ellipse(INNER_LIPS, 100, 136, 26, 1)
+    ellipse(OUTER_LIPS, 100, 136, 30, 7)
+    points[NOSE] = [[100, 68], [100, 80], [100, 91], [100, 100], [100, 105],
+                    [100, 113], [86, 110], [93, 110], [107, 110], [114, 110],
+                    [84, 106], [116, 106]]
+    return points
+
+
+class FaceDetailTests(unittest.TestCase):
+    def test_enhancement_preserves_landmark_pixel_centers(self):
+        points = landmarks() * 0.6
+        lighting = np.zeros((128, 128, 3), np.uint8)
+        for scale in (1, 4):
+            pixels = np.zeros((128 * scale, 128 * scale, 3), np.uint8)
+            prediction = Prediction(pixels, points.copy(), lighting, Pose(0, 0))
+            engine = Mock(_views=[])
+            engine._mesh.return_value = (points + 0.5) * scale - 0.5
+            FaceEngine._accept_prediction(engine, prediction)
+            self.assertIs(engine._mesh.call_args.args[0], pixels)
+            np.testing.assert_allclose(prediction.points, points, atol=1e-5)
+
+    def test_gaze_is_independent_of_head_roll_and_scale(self):
+        points = landmarks()
+        points[IRISES[0], 0] += 6
+        rotated = points @ np.float32([[0, 2], [-2, 0]]) + 400
+        for mesh in (points, rotated):
+            np.testing.assert_allclose(_gaze(mesh, EYES[0], IRISES[0]), [0.15, 0], atol=1e-5)
+
+    def test_blink_and_open_mouth_expose_current_frame(self):
+        source = landmarks()
+        live = source.copy()
+        live[EYES[0], 1] = 76
+        live[INNER_LIPS[11:], 1] += 16
+        opacity = _face_opacity(live, source, (200, 200))
+        self.assertLess(opacity[76, 66], 0.05)
+        self.assertLess(opacity[143, 100], 0.05)
+        self.assertGreater(opacity[102, 100], 0.95)
+
+    def test_nose_motion_is_local_and_does_not_fold_the_warp(self):
+        target = landmarks()
+        generated = target.copy()
+        generated[NOSE, 0] += 6
+        source = expression_points(target, generated) * 0.6
+        mapping = _sampling_map(target, source, (200, 200))
+        self.assertIsNotNone(mapping)
+        for index in [1, 98, 327, 33, 263, 61, 291]:
+            x, y = target[index].round().astype(int)
+            np.testing.assert_allclose(mapping[y, x], source[index], atol=0.75)
+        dx = np.diff(mapping, axis=1)[:-1]
+        dy = np.diff(mapping, axis=0)[:, :-1]
+        determinant = dx[:, :, 0] * dy[:, :, 1] - dx[:, :, 1] * dy[:, :, 0]
+        self.assertTrue((determinant > 0).all())
+
+    @patch("face_swap.LIVE_TEXTURE", 1.0)
+    def test_detail_preserves_flat_skin_and_limits_contrast(self):
+        flat = np.full((200, 200, 3), 128, np.uint8)
+        points = landmarks()
+        self.assertFalse(_fine_detail(flat, flat, points).any())
+        edge = flat.copy()
+        edge[:, :100] = 0
+        texture = _fine_detail(edge, flat, points)
+        self.assertLess(texture[105, 99], 0)
+        self.assertGreater(texture[105, 100], 0)
+        self.assertLessEqual(np.abs(texture).max(), 20)
+
+
+if __name__ == "__main__":
+    unittest.main()
