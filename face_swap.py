@@ -6,7 +6,9 @@ import cv2
 import numpy as np
 from PySide6.QtGui import QImage
 
+from appearance import Appearance
 from config import (
+    DEFAULT_COVERAGE,
     DETECTION_INTERVAL,
     FACE_CONFIDENCE,
     FACE_EDGE_FEATHER,
@@ -21,9 +23,17 @@ from config import (
     POSE_CACHE_SIZE,
     PREDICTION_FADE_MS,
     PROCESSING_THREADS,
+    RECOVERY_CONFIDENCE,
+    REFERENCE_LIKENESS,
+    REPROJECT_LIMIT,
+    TRACK_HOLD_SECONDS,
+    VIEW_RETENTION_SECONDS,
 )
-from synthesis import Portrait, Prediction, Synthesizer, cpu_session
-from tracking import Pose, head_pose, tracking_box
+from devices import CPU, Device
+from geometry import reflect, surface_map
+from inference import session
+from synthesis import Portrait, Prediction, Synthesizer
+from tracking import Pose, follow_motion, head_pose, normalize_light, tracking_box
 
 
 # MediaPipe landmark indices around the outline, brows, eyes, nose and lips.
@@ -57,14 +67,18 @@ def rgb_pixels(image: QImage) -> np.ndarray:
 
 
 class FaceEngine:
-    def __init__(self) -> None:
+    def __init__(self, device: Device = CPU) -> None:
+        self.device = device
         cv2.setNumThreads(PROCESSING_THREADS)
         self.detector = cv2.FaceDetectorYN.create(
             str(MODEL_DIR / "yunet.onnx"), "", (LIVE_DETECTION_SIZE,) * 2, FACE_CONFIDENCE
         )
-        self.mesh = cpu_session("face_landmarks_detector.onnx", PROCESSING_THREADS)
+        # Tracking stays on the CPU to keep it responsive while the graphics
+        # adapter is busy generating or enhancing a texture.
+        self.mesh = session("face_landmarks_detector.onnx", PROCESSING_THREADS)
         self.input_name = self.mesh.get_inputs()[0].name
         self.synthesizer: Synthesizer | None = None
+        self.appearance = Appearance()
         self._portrait: Portrait | None = None
         self._previous: np.ndarray | None = None
         self._views: list[Prediction] = []
@@ -73,21 +87,28 @@ class FaceEngine:
         self._transition: Prediction | None = None
         self._updated = 0.0
         self._last_seen = 0.0
+        self._last_mesh = None
+        self._gray = None
+        self._coasting = False
+        self._reflected = False
+        self._opposite: tuple[Prediction, Prediction] | None = None
 
-    def _detect(self, pixels: np.ndarray, size: int) -> list[np.ndarray]:
+    def _detect(self, pixels: np.ndarray, size: int, *, recovery: bool = False) -> list[np.ndarray]:
         height, width = pixels.shape[:2]
         scale = size / max(width, height)
         scaled = cv2.resize(pixels, (max(1, round(width * scale)), max(1, round(height * scale))))
         square = np.zeros((size, size, 3), np.uint8)
         square[:scaled.shape[0], :scaled.shape[1]] = cv2.cvtColor(scaled, cv2.COLOR_RGB2BGR)
         self.detector.setInputSize((size, size))
+        self.detector.setScoreThreshold(RECOVERY_CONFIDENCE if recovery else FACE_CONFIDENCE)
         _, faces = self.detector.detect(square)
         if faces is None:
             return []
         return [face[:14] / scale for face in faces]
 
     def _mesh(
-        self, pixels: np.ndarray, face: np.ndarray, min_presence: float = 0.0
+        self, pixels: np.ndarray, face: np.ndarray, min_presence: float = 0.0,
+        *, adjust_light: bool = False, reflected: bool = False,
     ) -> np.ndarray | None:
         x, y, width, height, left_x, left_y, right_x, right_y = face[:8]
         center = (float(x + width / 2), float(y + height / 2))
@@ -97,41 +118,73 @@ class FaceEngine:
         matrix = cv2.getRotationMatrix2D(center, float(angle), scale)
         matrix[:, 2] += 128 - np.array(center)
         crop = cv2.warpAffine(pixels, matrix, (256, 256), borderMode=cv2.BORDER_REPLICATE)
+        if adjust_light:
+            crop = normalize_light(crop)
+        if reflected:
+            crop = cv2.flip(crop, 1)
         inputs = {self.input_name: crop[None].astype(np.float32) / 255}
         coordinates, presence = self.mesh.run(["Identity", "Identity_1"], inputs)
         if presence.item() < min_presence or not np.isfinite(coordinates).all():
             return None
         points = coordinates.reshape(-1, 3)
+        if reflected:
+            points = reflect(points, 256)
         xy = cv2.transform(points[None, :, :2], cv2.invertAffineTransform(matrix))[0]
         return np.column_stack((xy, points[:, 2] / scale))
 
     def _live_mesh(self, pixels: np.ndarray) -> np.ndarray | None:
         previous = self._previous
-        if previous is not None and self._tracked_frames < DETECTION_INTERVAL:
-            mesh = self._mesh(pixels, tracking_box(previous), min_presence=2.0)
-            if mesh is not None and head_pose(mesh) is not None:
-                self._tracked_frames += 1
-                return mesh
+        self._coasting = False
+        tracked = None
+        if previous is not None:
+            box = tracking_box(previous)
+            for flip in (self._reflected, not self._reflected):
+                candidate = self._mesh(pixels, box, 1.0, adjust_light=True, reflected=flip)
+                if candidate is not None and head_pose(candidate) is not None:
+                    tracked = candidate
+                    self._reflected = flip
+                    break
+        if tracked is not None and self._tracked_frames < DETECTION_INTERVAL:
+            self._tracked_frames += 1
+            return tracked
 
         self._tracked_frames = 0
-        faces = self._detect(pixels, LIVE_DETECTION_SIZE)
-        if faces:
-            face = max(faces, key=lambda candidate: candidate[2] * candidate[3])
-            mesh = self._mesh(pixels, face)
-            if mesh is not None:
-                return mesh
-        if previous is not None:
-            return self._mesh(pixels, tracking_box(previous), min_presence=2.0)
-        # A larger input can reacquire profiles and faces tilted away from the lens.
-        faces = self._detect(pixels, PHOTO_DETECTION_SIZE)
-        if not faces:
-            return None
-        face = max(faces, key=lambda candidate: candidate[2] * candidate[3])
-        return self._mesh(pixels, face)
+        adjusted = normalize_light(pixels)
+        enhanced = None
+        # A profile can be much easier for the detector from one side.
+        # Reflect both the image and the landmark identities on recovery.
+        passes = [(False, False), (True, False), (False, True), (True, True)]
+        for mirrored, local in passes:
+            if local and enhanced is None:
+                enhanced = normalize_light(pixels, local=True)
+            frame = enhanced if local else adjusted
+            if mirrored:
+                frame = cv2.flip(frame, 1)
+            size = PHOTO_DETECTION_SIZE if local else LIVE_DETECTION_SIZE
+            faces = self._detect(frame, size, recovery=local or mirrored)
+            for face in sorted(faces, key=lambda f: f[2] * f[3], reverse=True)[:2]:
+                mesh = self._mesh(frame, face, 1.0 if local or mirrored else 0.0)
+                if mirrored and mesh is not None:
+                    mesh = reflect(mesh, pixels.shape[1])
+                if mesh is not None and head_pose(mesh) is not None:
+                    self._reflected = mirrored
+                    return mesh
+            if tracked is not None:
+                return tracked
+        # Bridge only very short failures with measured movement. A blank
+        # frame or scene change must never leave a frozen face on screen.
+        if self._last_mesh is not None and monotonic() - self._last_seen < TRACK_HOLD_SECONDS:
+            gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
+            moved = follow_motion(self._gray, gray, self._last_mesh)
+            if moved is not None:
+                self._coasting = True
+                return moved
+        return None
 
     def prepare(self, image: QImage) -> Portrait:
         pixels = rgb_pixels(image)
-        faces = self._detect(pixels, PHOTO_DETECTION_SIZE)
+        adjusted = normalize_light(pixels)
+        faces = self._detect(adjusted, PHOTO_DETECTION_SIZE)
         if not faces:
             raise ValueError("No face found. Choose a well-lit, front-facing portrait.")
         if len(faces) > 1:
@@ -139,20 +192,30 @@ class FaceEngine:
         face = faces[0]
         if face[2] < MIN_REFERENCE_FACE_WIDTH:
             raise ValueError("Face too small. Choose a closer portrait or crop around the face.")
-        mesh = self._mesh(pixels, face)
+        mesh = self._mesh(adjusted, face, adjust_light=True)
         if mesh is None or not faces_forward(mesh[:, :2]):
             raise ValueError("Choose a straight-on photo with both eyes and the mouth visible.")
         points = mesh[:, :2]
         outline = points[OUTLINE]
         if np.any(outline < 0) or np.any(outline >= [image.width(), image.height()]):
             raise ValueError("Face cut off. Include the whole forehead and chin.")
+        portrait = self.load_synthesizer().encode(adjusted, points)
+        portrait.parts = self.appearance.prepare(pixels, points)
+        return portrait
+
+    def load_synthesizer(self) -> Synthesizer:
         if self.synthesizer is None:
-            self.synthesizer = Synthesizer()
-        return self.synthesizer.encode(pixels, points)
+            self.synthesizer = Synthesizer(self.device)
+        return self.synthesizer
 
     def reset(self) -> None:
+        self.appearance.reset()
         self._portrait = None
         self._previous = None
+        self._gray = self._last_mesh = None
+        self._coasting = False
+        self._reflected = False
+        self._opposite = None
         self._views.clear()
         self._tracked_frames = 0
         self._prediction = None
@@ -161,16 +224,22 @@ class FaceEngine:
             self.synthesizer.reset()
 
     def close(self) -> None:
+        self.appearance.close()
         if self.synthesizer is not None:
             self.synthesizer.close()
 
     def _track(self, points: np.ndarray) -> np.ndarray:
         now = monotonic()
         if self._previous is not None:
-            old_size = np.linalg.norm(self._previous[10] - self._previous[152])
-            size = np.linalg.norm(points[10] - points[152])
+            # Individual landmarks cross much of the image during a fast
+            # turn. Only clear learned angles if the entire head jumps.
+            old_size = np.ptp(self._previous[:468], axis=0).max()
+            size = np.ptp(points[:468], axis=0).max()
+            old_center = (self._previous[:468].min(axis=0) + self._previous[:468].max(axis=0)) / 2
+            center = (points[:468].min(axis=0) + points[:468].max(axis=0)) / 2
             motion = np.linalg.norm(points - self._previous, axis=1, keepdims=True) / max(1, size)
-            if motion[1, 0] > 0.55 or not 0.6 * old_size < size < 1.65 * old_size:
+            jump = np.linalg.norm(center - old_center) > 0.30 * (size + old_size)
+            if jump or not 0.6 * old_size < size < 1.65 * old_size:
                 self.reset()
             else:
                 # Let each lid, iris, lip and the nose respond together. Otherwise
@@ -192,7 +261,7 @@ class FaceEngine:
         ratio = fresh.pixels.shape[0] / 128
         box = tracking_box((fresh.points + 0.5) * ratio - 0.5)
         generated = self._mesh(fresh.pixels, box)
-        if generated is not None:
+        if generated is not None and abs(fresh.pose.yaw) < 60 and abs(fresh.pose.pitch) < 48:
             features = (generated[:, :2] + 0.5) / ratio - 0.5
             fresh.points = expression_points(fresh.points, features)
         # A slow prediction belongs to the view that requested it. It can be
@@ -205,13 +274,26 @@ class FaceEngine:
             return None
         best = min(self._views, key=lambda view: view.pose.distance(pose))
         distance = best.pose.distance(pose)
-        if distance >= MAX_POSE_DIFFERENCE:
+        if distance > MAX_POSE_DIFFERENCE and abs(pose.yaw) > 25:
+            # A rapid left-to-right turn may happen before a second real
+            # view is ready. Prefer real views whenever they are close.
+            other = Pose(-pose.yaw, pose.pitch)
+            source = min(self._views, key=lambda view: view.pose.distance(other))
+            if source.pose.distance(other) + 12 < distance:
+                if self._opposite is None or self._opposite[0] is not source:
+                    self._opposite = source, Prediction(
+                        cv2.flip(source.pixels, 1), reflect(source.points, 128),
+                        cv2.flip(source.lighting, 1), Pose(-source.pose.yaw, source.pose.pitch)
+                    )
+                best = self._opposite[1]
+                distance = best.pose.distance(pose)
+        if distance >= REPROJECT_LIMIT:
             self._prediction = self._transition = None
             return None
         current = self._prediction
         if current is not None and any(view is current for view in self._views):
             # Hysteresis prevents flickering at the midpoint between two views.
-            if current.pose.distance(pose) < min(distance + 4, MAX_POSE_DIFFERENCE):
+            if current.pose.distance(pose) < min(distance + 4, REPROJECT_LIMIT):
                 return current
         if best is not current:
             self._transition = current
@@ -219,21 +301,32 @@ class FaceEngine:
             self._prediction = best
         return best
 
-    def apply(self, image: QImage, portrait: Portrait) -> tuple[QImage, str]:
+    def apply(self, image: QImage, portrait: Portrait,
+              coverage: str = DEFAULT_COVERAGE) -> tuple[QImage, str]:
         pixels = rgb_pixels(image)
-        if self._portrait is not portrait or monotonic() - self._last_seen > 0.5:
+        if self._portrait is not portrait or monotonic() - self._last_seen > VIEW_RETENTION_SECONDS:
             self.reset()
         mesh = self._live_mesh(pixels)
         if mesh is None:
+            sample = cv2.cvtColor(cv2.resize(pixels, (32, 32)), cv2.COLOR_RGB2GRAY)
+            if sample.max() < 18:
+                return image, "More light needed"
+            if sample.min() > 238:
+                return image, "Reduce glare"
             return image, "Looking for a face"
         pose = head_pose(mesh)
         if pose is None:
             return image, "Reacquiring face"
-        points = self._track(mesh[:, :2].copy())
-        self._portrait = portrait
-        fresh = self.synthesizer.update(pixels, points, portrait, pose)
-        if fresh is not None:
-            self._accept_prediction(fresh)
+        points = mesh[:, :2].copy()
+        if not self._coasting:
+            points = self._track(points)
+            self._gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
+            self._last_mesh = mesh
+            self._portrait = portrait
+            fresh = self.load_synthesizer().update(pixels, points, portrait, pose)
+            if fresh is not None:
+                self._accept_prediction(fresh)
+        self.appearance.apply(pixels, points, pose, portrait.parts, coverage)
         prediction = self._select_view(pose)
         if prediction is None:
             return image, "Matching angle…" if self._views else "Preparing face…"
@@ -241,11 +334,14 @@ class FaceEngine:
         if elapsed_ms >= PREDICTION_FADE_MS:
             self._transition = None
         mix = min(1.0, elapsed_ms / max(1, PREDICTION_FADE_MS))
-        if not blend_face(pixels, points, prediction, pose, self._transition, mix):
+        if not blend_face(pixels, points, prediction, pose, self._transition, mix, mesh[:, 2]):
             return image, "Reacquiring face"
         result = QImage(pixels.data, image.width(), image.height(), pixels.strides[0],
                         QImage.Format.Format_RGB888)
-        return result.copy(), "Face swap active"
+        status = "Face swap active"
+        if coverage != "Face" and (not self.appearance.enabled or portrait.parts is None):
+            status = "Face only"
+        return result.copy(), status
 
 
 def faces_forward(points: np.ndarray, margin: float = 0.18) -> bool:
@@ -261,11 +357,17 @@ def faces_forward(points: np.ndarray, margin: float = 0.18) -> bool:
 def expression_points(aligned: np.ndarray, generated: np.ndarray) -> np.ndarray:
     """Register the generated features while retaining the portrait's proportions."""
     points = aligned.copy()
-    for ids in FEATURES:
-        points[ids] = generated[ids]
-    # Correct the nose position fully, but keep some of its individual shape.
+    # Anchoring every synthesized landmark exactly to its webcam counterpart
+    # erases the portrait's proportions. Carry the expression relative to
+    # the original head pose, with closer registration inside the mouth.
+    likeness = float(np.clip(REFERENCE_LIKENESS, 0, 1))
+    for ids in [*EYES, OUTER_LIPS]:
+        points[ids] += (1 - 0.88 * likeness) * (generated[ids] - aligned[ids])
+    points[INNER_LIPS] += (1 - 0.33 * likeness) * (generated[INNER_LIPS] - aligned[INNER_LIPS])
+    for iris in IRISES:
+        points[iris] = generated[iris]
     delta = generated[NOSE] - aligned[NOSE]
-    points[NOSE] = aligned[NOSE] + 0.6 * delta + 0.4 * delta.mean(axis=0)
+    points[NOSE] += (1 - 0.90 * likeness) * delta + 0.90 * likeness * delta.mean(axis=0)
     return points
 
 
@@ -358,7 +460,7 @@ def _face_opacity(local: np.ndarray, source: np.ndarray, shape: tuple[int, int])
     width = np.linalg.norm(local[234] - local[454])
     mask = np.zeros(shape, np.uint8)
     upper_edge = local[BROWS] + (local[10] - local[152]) * 0.14
-    boundary = np.vstack((upper_edge, local[OUTLINE[3:16]], local[[1, 98, 327]]))
+    boundary = np.vstack((upper_edge, local[OUTLINE], local[[1, 98, 327]]))
     cv2.fillConvexPoly(mask, cv2.convexHull(np.rint(boundary).astype(np.int32)), 255)
     # Keep the fade intact even where the jaw touches the crop boundary.
     padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
@@ -371,7 +473,7 @@ def _face_opacity(local: np.ndarray, source: np.ndarray, shape: tuple[int, int])
     brows = np.zeros(shape, np.uint8)
     for arc in BROW_ARCS:
         curve = np.rint(local[arc] * 16).astype(np.int32)
-        cv2.polylines(brows, [curve], False, 190, max(2, round(width * 0.068)), shift=4)
+        cv2.polylines(brows, [curve], False, 65, max(2, round(width * 0.068)), shift=4)
     keep_live = cv2.GaussianBlur(brows, (0, 0), max(0.75, width * 0.018)).astype(np.float32) / 255
 
     # Keep the current pupils and mouth interior sharp between neural updates.
@@ -392,8 +494,8 @@ def _face_opacity(local: np.ndarray, source: np.ndarray, shape: tuple[int, int])
         else:
             iris = IRISES[index]
             gaze = np.linalg.norm(_gaze(local, contour, iris) - _gaze(source, contour, iris))
-            strength = min(1.0, max(0.86 + 2 * gaze, (0.22 - opening) * 10, change * 6))
-            padding = 0.024
+            strength = min(1.0, max(0.24 + 5 * gaze, (0.22 - opening) * 10, change * 6))
+            padding = 0.012
         margin = max(1, round(width * min(0.08, 0.22 * change + padding)))
         # Subpixel coordinates avoid a one-pixel jump as the lips move slowly.
         polygon = np.rint(live * 16).astype(np.int32)
@@ -407,7 +509,9 @@ def _warp(image: np.ndarray, mapping: np.ndarray) -> np.ndarray:
     return cv2.remap(image, mapping, None, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101)
 
 
-def _lighting_change(live: np.ndarray, lighting: np.ndarray, opacity: np.ndarray) -> np.ndarray:
+def _lighting_change(
+    live: np.ndarray, lighting: np.ndarray, warped: np.ndarray, opacity: np.ndarray
+) -> np.ndarray:
     """Track how the light has changed since the network sampled the camera."""
     height, width = opacity.shape
     # Estimate the broad lighting difference on a small grid. Normalize by the
@@ -416,6 +520,12 @@ def _lighting_change(live: np.ndarray, lighting: np.ndarray, opacity: np.ndarray
     current = cv2.resize(live, size, interpolation=cv2.INTER_AREA)
     weights = cv2.resize(opacity, size, interpolation=cv2.INTER_AREA)
     delta = cv2.subtract(current, lighting, dtype=cv2.CV_32F)
+    # Match the actual enhanced skin near the transition, including any
+    # color shift introduced by super-resolution. Keep the portrait shading
+    # in the center. Never copy sharp webcam contours into the correction.
+    enhanced = cv2.resize(warped, size, interpolation=cv2.INTER_AREA)
+    edge = np.clip((1 - weights) * 1.8, 0, 1)
+    delta += cv2.subtract(lighting, enhanced, dtype=cv2.CV_32F) * edge[:, :, None]
     field = np.dstack((delta * weights[:, :, None], weights))
     radius = max(0.5, size[0] * LIGHTING_RADIUS)
     field = cv2.GaussianBlur(field, (0, 0), radius, sigmaY=radius * width / height)
@@ -451,13 +561,31 @@ def _fine_detail(live: np.ndarray, warped: np.ndarray, local: np.ndarray) -> np.
 
 
 def _render_view(
-    region: np.ndarray, local: np.ndarray, prediction: Prediction, pose: Pose
+    region: np.ndarray, local: np.ndarray, prediction: Prediction, pose: Pose,
+    depth: np.ndarray | None = None,
 ) -> np.ndarray | None:
     distance = pose.distance(prediction.pose)
-    if distance >= MAX_POSE_DIFFERENCE:
+    if distance >= REPROJECT_LIMIT:
         return None
     size = (region.shape[1], region.shape[0])
-    mapping = _sampling_map(local, prediction.points, size)
+    # As the angle changes, switch from small expression corrections to a
+    # projection of the visible surface. Blend the coordinates only where
+    # both maps have valid samples.
+    amount = float(np.clip((distance - MAX_POSE_DIFFERENCE + 16) / 16, 0, 1))
+    mapping = _sampling_map(local, prediction.points, size) if amount < 1 else None
+    visibility = None
+    if amount > 0 or mapping is None:
+        surface = surface_map(local, prediction.points, size, depth)
+        if surface is None:
+            if mapping is None:
+                return None
+        else:
+            projection, visibility = surface
+            if mapping is None:
+                mapping = projection
+            else:
+                mapping += (projection - mapping) * (amount * visibility[:, :, None])
+                visibility = 1 - amount * (1 - visibility)
     if mapping is None:
         return None
     # Leave sampling headroom for the final warp. Only prefilter when the
@@ -475,8 +603,10 @@ def _render_view(
     # for this angle. Never extend a strip of edge pixels across the face.
     border = np.minimum(mapping, 127 - mapping)
     opacity *= np.clip(np.minimum(border[:, :, 0], border[:, :, 1]) / 5, 0, 1)
-    opacity *= min(1, (MAX_POSE_DIFFERENCE - distance) / 12)
-    correction = _lighting_change(region, lighting, opacity)
+    opacity *= min(1, (REPROJECT_LIMIT - distance) / 10)
+    if visibility is not None:
+        opacity *= visibility
+    correction = _lighting_change(region, lighting, warped, opacity)
     residual = cv2.subtract(warped, region, dtype=cv2.CV_32F) + correction
     residual += _fine_detail(region, warped, local)[:, :, None]
     return opacity[:, :, None] * residual
@@ -485,6 +615,7 @@ def _render_view(
 def blend_face(
     frame: np.ndarray, points: np.ndarray, prediction: Prediction, pose: Pose,
     previous: Prediction | None = None, mix: float = 1.0,
+    depth: np.ndarray | None = None,
 ) -> bool:
     height, width = frame.shape[:2]
     x, y, w, h = cv2.boundingRect(points[:468])
@@ -494,13 +625,13 @@ def blend_face(
         return False
     region = frame[top:bottom, left:right]
     local = points - np.float32([left, top])
-    detail = _render_view(region, local, prediction, pose)
+    detail = _render_view(region, local, prediction, pose, depth)
     if detail is None:
         return False
     if previous is not None:
         # Map each view directly onto this frame. Chaining two nonrigid warps
         # can amplify distortion when the head turns during a model refresh.
-        earlier = _render_view(region, local, previous, pose)
+        earlier = _render_view(region, local, previous, pose, depth)
         if earlier is not None:
             detail = cv2.addWeighted(earlier, 1 - mix, detail, mix, 0)
     result = region + detail

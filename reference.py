@@ -22,7 +22,7 @@ class ReferencePanel(QFrame):
     check_requested = Signal(QImage)
     changed = Signal()
 
-    def __init__(self) -> None:
+    def __init__(self, coverage: QVBoxLayout | None = None) -> None:
         super().__init__()
         self.setObjectName("card")
         self.reference_path: Path | None = None
@@ -35,12 +35,9 @@ class ReferencePanel(QFrame):
         self._thumbnail.setAccessibleName("Reference image thumbnail")
 
         self._title = QLabel("Reference face", objectName="sectionTitle")
-        guidance = QLabel(
-            "JPG, PNG, WebP or BMP · One well-lit, front-facing close-up. "
-            "Show both eyes, forehead and chin.",
-            objectName="secondary", wordWrap=True,
-        )
-        guidance.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._guidance = QLabel(objectName="secondary", wordWrap=True)
+        self._guidance.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.show_guidance("Face")
         self._detail = QLabel(objectName="secondary", textFormat=Qt.TextFormat.PlainText)
         self._detail.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._detail.setStyleSheet("color: #8ee6c1")
@@ -57,7 +54,7 @@ class ReferencePanel(QFrame):
         info = QVBoxLayout()
         info.setSpacing(3)
         info.addWidget(self._title)
-        info.addWidget(guidance)
+        info.addWidget(self._guidance)
         info.addWidget(self._detail)
         info.addWidget(self._error)
 
@@ -66,9 +63,22 @@ class ReferencePanel(QFrame):
         layout.setSpacing(12)
         layout.addWidget(self._thumbnail)
         layout.addLayout(info, 1)
+        if coverage is not None:
+            layout.addLayout(coverage)
         layout.addWidget(self._remove)
         layout.addWidget(self._choose)
         self.clear_image()
+
+    @Slot(str)
+    def show_guidance(self, mode: str) -> None:
+        framing = {
+            "Face": "Include the forehead, eyes and chin.",
+            "Head": "Include the hairline, full hairstyle and chin.",
+            "Person": "Include hair, neck and clothing. Keep the face large and clear.",
+        }
+        self._guidance.setText(
+            f"JPG, PNG, WebP or BMP · One well-lit, front-facing portrait. {framing[mode]}"
+        )
 
     def _choose_image(self) -> None:
         directory = str(self.reference_path.parent) if self.reference_path else ""

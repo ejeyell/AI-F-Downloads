@@ -16,10 +16,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from appearance import MODEL as SEGMENTER
 from camera import CameraCapture
 from config import (
-    APP_NAME, APP_VERSION, DEFAULT_RESOLUTION, MINIMUM_WINDOW_SIZE, RESOLUTIONS, WINDOW_SIZE,
+    APP_NAME, APP_VERSION, DEFAULT_COVERAGE, DEFAULT_RESOLUTION, MINIMUM_WINDOW_SIZE,
+    RESOLUTIONS, WINDOW_SIZE,
 )
+from devices import Device, devices, enhancement_available
+from inference import GPU_AVAILABLE
 from preview import PreviewPanel, camera_icon
 from processing import FaceWorker
 from reference import ReferencePanel
@@ -37,8 +41,9 @@ class SelectionBox(QComboBox):
 
 
 class MainWindow(QMainWindow):
-    process_requested = Signal(int, QImage, object)
+    process_requested = Signal(int, QImage, object, str)
     reset_requested = Signal()
+    device_requested = Signal(object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -58,6 +63,24 @@ class MainWindow(QMainWindow):
         self._active_device_id: QByteArray | None = None
         self._actual_size = QSize()
         self._status = QLabel(objectName="cameraStatus")
+        self._switching = False
+        self._processor = SelectionBox()
+        self._processor.setAccessibleName("AI processor")
+        self._processors = devices()
+        for index, device in enumerate(self._processors):
+            self._processor.addItem(device.label)
+            hint = device.description
+            if device.index is not None and not GPU_AVAILABLE:
+                self._processor.model().item(index).setEnabled(False)
+                hint = "Install the DirectML runtime described in README.md to use this GPU."
+            elif device.hybrid and not enhancement_available():
+                self._processor.model().item(index).setEnabled(False)
+                hint = "Hybrid mode needs the local Real-ESRGAN model and ENHANCE_FACE enabled."
+            self._processor.setItemData(index, hint, Qt.ItemDataRole.ToolTipRole)
+        self._processor.setToolTip(self._processors[0].description)
+        self._processor.currentIndexChanged.connect(self._select_processor)
+        self._processor_label = QLabel("AI processor", objectName="fieldLabel")
+        self._processor_label.setBuddy(self._processor)
         self._camera_select = SelectionBox()
         self._camera_select.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._camera_select.setMinimumWidth(140)
@@ -77,7 +100,23 @@ class MainWindow(QMainWindow):
 
         self._original = PreviewPanel("Original camera", "— FPS", show_resolution=True)
         self._ai = PreviewPanel("AI camera", "Choose a photo")
-        self.reference_panel = ReferencePanel()
+        self._coverage = SelectionBox()
+        for name, hint in (
+            ("Face", "Swap facial features only."),
+            ("Head", "Also match hair color, strand detail and skin tone."),
+            ("Person", "Also match visible body skin and clothing colors."),
+        ):
+            self._coverage.addItem(name)
+            self._coverage.setItemData(self._coverage.count() - 1, hint, Qt.ItemDataRole.ToolTipRole)
+        if SEGMENTER.is_file():
+            self._coverage.setCurrentText(DEFAULT_COVERAGE)
+            self._coverage.setToolTip("For Head or Person, include hair or clothing in the reference.")
+        else:
+            self._coverage.setEnabled(False)
+            self._coverage.setToolTip("Run setup_models.py to enable Head and Person.")
+        self.reference_panel = ReferencePanel(self._control_field("Coverage", self._coverage))
+        self.reference_panel.show_guidance(self._coverage.currentText())
+        self._coverage.currentTextChanged.connect(self.reference_panel.show_guidance)
         self._generation = 0
         self._processing = False
         self._latest_image: QImage | None = None
@@ -87,6 +126,8 @@ class MainWindow(QMainWindow):
         self._thread.finished.connect(self._worker.close)
         self._thread.finished.connect(self._worker.deleteLater)
         self.reset_requested.connect(self._worker.reset)
+        self.device_requested.connect(self._worker.select_device)
+        self._worker.device_changed.connect(self._processor_ready)
         self.reference_panel.check_requested.connect(self._worker.check_photo)
         self._worker.checked.connect(self.reference_panel.finish_check)
         self.reference_panel.changed.connect(self._reset_swap)
@@ -113,6 +154,8 @@ class MainWindow(QMainWindow):
         header.addWidget(logo)
         header.addWidget(title)
         header.addStretch()
+        header.addWidget(self._processor_label)
+        header.addWidget(self._processor)
         header.addWidget(self._status)
         layout.addLayout(header)
 
@@ -186,6 +229,29 @@ class MainWindow(QMainWindow):
         self._original.show_message("Starting camera…", "Waiting for the first frame.")
         self._capture.start(device, (resolution.width(), resolution.height()))
 
+    @Slot(int)
+    def _select_processor(self, index: int) -> None:
+        self._switching = True
+        self._processor.setEnabled(False)
+        self._processor_label.setText("Loading…")
+        self._generation += 1
+        self._latest_image = None
+        self._ai.set_badge("Loading processor…")
+        self.device_requested.emit(self._processors[index])
+
+    @Slot(object, str)
+    def _processor_ready(self, device: Device, error: str) -> None:
+        self._switching = False
+        with QSignalBlocker(self._processor):
+            self._processor.setCurrentIndex(self._processors.index(device))
+        self._processor.setEnabled(True)
+        self._processor_label.setText("CPU fallback" if error else "AI processor")
+        self._processor_label.setToolTip(error or device.description)
+        self._processor.setToolTip(error or device.description)
+        self._reset_swap()
+        if error:
+            self._ai.set_badge("CPU fallback")
+
     @Slot()
     def stop_camera(self) -> None:
         self._capture.stop()
@@ -202,14 +268,14 @@ class MainWindow(QMainWindow):
         frame = QPixmap.fromImage(image)
         self._original.show_frame(frame)
         portrait = self.reference_panel.portrait
-        if portrait is None:
+        if portrait is None or self._switching:
             self._ai.show_frame(frame)
         elif self._processing:
             # Replace any waiting frame with the latest expression.
             self._latest_image = image
         else:
             self._processing = True
-            self.process_requested.emit(self._generation, image, portrait)
+            self.process_requested.emit(self._generation, image, portrait, self._coverage.currentText())
 
     @Slot(int, QImage, str)
     def _display_result(self, generation: int, image: QImage, status: str) -> None:
@@ -217,7 +283,8 @@ class MainWindow(QMainWindow):
             self._processing = False
         else:
             self.process_requested.emit(
-                self._generation, self._latest_image, self.reference_panel.portrait
+                self._generation, self._latest_image, self.reference_panel.portrait,
+                self._coverage.currentText(),
             )
             self._latest_image = None
         if generation != self._generation or self._active_device_id is None:
@@ -231,7 +298,9 @@ class MainWindow(QMainWindow):
         self._generation += 1
         self._latest_image = None
         self.reset_requested.emit()
-        if self.reference_panel.portrait is None:
+        if self._switching:
+            self._ai.set_badge("Loading processor…")
+        elif self.reference_panel.portrait is None:
             self._ai.set_badge("Choose a photo")
             self._ai.show_message("Add a reference face", "Choose a portrait below to enable face swap.")
         else:

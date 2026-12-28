@@ -1,0 +1,82 @@
+"""Angle, lighting and coverage regressions without a camera or ONNX weights."""
+
+import unittest
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+
+from appearance import ANCHORS, Parts, transfer
+from config import MODEL_DIR
+from geometry import reflect, surface_map
+from tracking import Pose, follow_motion, head_pose, normalize_light
+
+
+def face():
+    lines = (MODEL_DIR / "canonical_face_model.obj").read_text(encoding="ascii").splitlines()
+    vertices = np.float32([line.split()[1:] for line in lines if line.startswith("v ")])
+    # Convert the canonical coordinates to camera pixels and add both irises.
+    points = np.vstack([vertices, np.repeat(vertices[[33, 263]], 5, axis=0)])
+    return points * np.float32([11, -11, -11]) + np.float32([128, 128, 0])
+
+
+class TrackingTests(unittest.TestCase):
+    def test_mirror_preserves_left_right_and_depth(self):
+        mesh = face()
+        flipped = reflect(mesh, 256)
+        self.assertEqual(flipped[33, 2], mesh[263, 2])
+        self.assertAlmostEqual(flipped[61, 0], 255 - mesh[291, 0], places=4)
+        np.testing.assert_allclose(reflect(flipped, 256), mesh, atol=2e-5)
+
+    def test_profiles_and_nods_keep_visible_surface(self):
+        mesh = face()
+        origin = np.float32([128, 128, 0])
+        for yaw, pitch in [(77, 0), (-77, 0), (0, 51), (0, -55), (35, 30)]:
+            with self.subTest(yaw=yaw, pitch=pitch):
+                rotation = cv2.Rodrigues(np.deg2rad(np.float32([pitch, yaw, 0])))[0]
+                moved = (mesh - origin) @ rotation.T + origin
+                self.assertIsNotNone(head_pose(moved))
+                result = surface_map(moved[:, :2], mesh[:, :2] / 2, (256, 256), moved[:, 2])
+                self.assertIsNotNone(result)
+                coords, visible = result
+                self.assertTrue(np.isfinite(coords).all())
+                self.assertGreater(visible.mean(), 0.08)
+                self.assertEqual(visible[0, 0], 0)
+        self.assertIsNone(head_pose(np.zeros_like(mesh)))
+        self.assertIsNone(surface_map(np.zeros((478, 2)), mesh[:, :2], (64, 64), None))
+
+    @patch("tracking.AUTO_LIGHTING", True)
+    def test_exposure_recovery_does_not_modify_the_input(self):
+        for base in (3, 219):
+            rgb = np.repeat((np.indices((64, 64))[0] // 3 + base)[:, :, None], 3, axis=2)
+            rgb = rgb.astype(np.uint8)
+            copy = rgb.copy()
+            self.assertGreater(np.ptp(normalize_light(rgb)), np.ptp(rgb))
+            np.testing.assert_array_equal(rgb, copy)
+        black = np.zeros((40, 40, 3), np.uint8)
+        self.assertFalse(normalize_light(black).any())
+
+    def test_motion_bridge_follows_translation_and_rejects_a_blank_frame(self):
+        old = np.random.default_rng(12).integers(0, 255, (256, 256), dtype=np.uint8)
+        new = cv2.warpAffine(old, np.float32([[1, 0, 4], [0, 1, 2]]), (256, 256))
+        mesh = face()
+        moved = follow_motion(old, new, mesh)
+        self.assertIsNotNone(moved)
+        np.testing.assert_allclose(moved[1, :2] - mesh[1, :2], [4, 2], atol=0.5)
+        self.assertIsNone(follow_motion(old, np.zeros_like(old), mesh))
+
+    @patch("appearance.COLOR_TRANSFER", 0.7)
+    def test_only_person_mode_changes_clothing_and_both_protect_background(self):
+        rgb = np.full((256, 256, 3), 100, np.uint8)
+        points = face()[:, :2]
+        masks = np.zeros((256, 256, 4), np.float32)
+        masks[60:130, 90:160, 2] = 1
+        masks[210:, 50:200, 3] = 1
+        live = Parts(points[ANCHORS], masks, {3: np.full(3, 100), 4: np.full(3, 100)}, rgb)
+        ref = Parts(points[ANCHORS], masks, {3: np.full(3, 130), 4: np.full(3, 25)}, rgb)
+        for mode in ("Head", "Person"):
+            output = rgb.copy()
+            transfer(output, points, Pose(0, 0), ref, live, mode)
+            self.assertGreater(output[100, 120, 0], 100)
+            self.assertEqual(output[0, 0, 0], 100)
+            self.assertEqual(output[240, 120, 0] < 100, mode == "Person")

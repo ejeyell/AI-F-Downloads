@@ -3,7 +3,7 @@
 from pathlib import Path
 
 APP_NAME = "AI Face Camera"
-APP_VERSION = "0.1.5"
+APP_VERSION = "0.1.6"
 
 # Window dimensions in Qt's device-independent pixels.
 WINDOW_SIZE = (1120, 740)
@@ -38,17 +38,44 @@ FACE_CONFIDENCE = 0.75
 PROCESSING_THREADS = 2
 # Neural synthesis runs alongside tracking. Leave CPU time for the webcam and UI.
 SYNTHESIS_THREADS = 3
+# Use the CPU for the large generator on dedicated cards with limited VRAM.
+# The selected GPU still runs two-pass enhancement on the generated texture.
+HYBRID_VRAM_LIMIT_MB = 2048
+# Blend in a second identity pass when the GPU can run the full generator.
+# 0 disables this pass. Higher values can soften expressions.
+GPU_IDENTITY_REFINEMENT = 0.50
+# Keep the generated portrait's proportions while following live expressions.
+# 0 attaches every feature to the webcam shape, 1 favors the reference.
+REFERENCE_LIKENESS = 0.85
+# Suppress traces of the live face that remain after synthesis (0 to 0.3).
+# This applies to near-frontal views and fades as the head turns.
+LIVE_IDENTITY_SUPPRESSION = 0.22
 # Time to blend a refreshed neural prediction into the moving face.
 # Set to 0 to show each prediction immediately.
 PREDICTION_FADE_MS = 160
 # Keep a small set of recent views while a single face is tracked. When the
 # closest view is too far from the current angle, wait for a better prediction.
-POSE_CACHE_SIZE = 6
+POSE_CACHE_SIZE = 10
 MAX_POSE_DIFFERENCE = 38.0  # degrees
+# For larger turns, reproject visible triangles from a more frontal view.
+# Never pull a hidden part of a profile across the visible cheek.
+REPROJECT_LIMIT = 85.0  # degrees between the cached view and the camera
+TRACK_HOLD_SECONDS = 0.22  # allow verified image motion to bridge a missed landmark frame
+VIEW_RETENTION_SECONDS = 1.25  # reuse recent angles after a brief loss of tracking
+RECOVERY_CONFIDENCE = 0.46  # always verify these weaker detections with the face mesh
+# Correct difficult exposure for detection and generation only. The original
+# camera panel and the final scene lighting come from the unchanged frame.
+AUTO_LIGHTING = True
+# The optional local portrait segmenter matches the reference palette.
+# Choose "Face", "Head" (hair and skin) or "Person" (also clothing).
+DEFAULT_COVERAGE = "Head"
+COLOR_TRANSFER = 0.62  # 0 to 1. Keep the live lighting, shading and fabric texture.
+SEGMENT_INTERVAL = 0.25  # minimum seconds between background mask updates
 # A full detector pass periodically corrects drift from landmark tracking.
 DETECTION_INTERVAL = 5  # processed frames
 # Use the local Real-ESRGAN model for a 512 px face crop when available.
 ENHANCE_FACE = True
+ENHANCER_FILE = MODEL_DIR / "realesr-general-x4v3.onnx"
 # Detail controls for the AI preview only (0 to 1). Lower these if your
 # camera has noticeable low-light noise or its own sharpening filter.
 FACE_SHARPNESS = 0.50  # Local contrast on generated features.

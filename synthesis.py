@@ -6,10 +6,15 @@ import logging
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 
-from config import ENHANCE_FACE, MODEL_DIR, PROCESSING_THREADS, SKIN_TONE_MATCH, SYNTHESIS_THREADS
-from tracking import Pose
+from appearance import Parts
+from config import (
+    ENHANCER_FILE, GPU_IDENTITY_REFINEMENT, LIVE_IDENTITY_SUPPRESSION, MODEL_DIR,
+    PROCESSING_THREADS, SKIN_TONE_MATCH, SYNTHESIS_THREADS,
+)
+from devices import CPU, Device, enhancement_available
+from inference import DeviceError, run, session
+from tracking import Pose, normalize_light
 
 
 # Standard five-point ArcFace template for a 112 px crop. InSwapper uses
@@ -20,7 +25,8 @@ TEMPLATE = np.float32([
 ])
 
 
-def aligned_face(rgb: np.ndarray, points: np.ndarray, size: int) -> tuple[np.ndarray, np.ndarray]:
+def aligned_face(rgb: np.ndarray, points: np.ndarray, size: int,
+                 pose: Pose | None = None) -> tuple[np.ndarray, np.ndarray]:
     # Use eye corners for alignment so looking sideways doesn't shift the head.
     features = np.float32([
         points[[33, 133]].mean(axis=0), points[[362, 263]].mean(axis=0),
@@ -34,24 +40,30 @@ def aligned_face(rgb: np.ndarray, points: np.ndarray, size: int) -> tuple[np.nda
     equations[1::2, 0], equations[1::2, 1], equations[1::2, 3] = y, x, 1
     a, b, tx, ty = np.linalg.lstsq(equations, destination.ravel(), rcond=None)[0]
     transform = np.float32([[a, -b, tx], [b, a, ty]])
+    if pose is not None and max(abs(pose.yaw), abs(pose.pitch)) > 28:
+        # The two eyes or the nose and mouth can project almost on top of
+        # each other. Keep the entire visible forehead, chin and nose in frame.
+        rotated = cv2.transform(points[None, :468], transform)[0]
+        low, high = rotated.min(axis=0), rotated.max(axis=0)
+        scale = min(1.0, (size - 6) / max(1, (high - low).max()))
+        transform *= scale
+        transform[:, 2] += np.clip(np.zeros(2), 3 - low * scale, size - 3 - high * scale)
     crop = cv2.warpAffine(rgb, transform, (size, size), flags=cv2.INTER_CUBIC,
                           borderMode=cv2.BORDER_REPLICATE)
     return crop, cv2.transform(points[None], transform)[0]
 
 
-def cpu_session(filename: str, threads: int) -> ort.InferenceSession:
-    options = ort.SessionOptions()
-    options.log_severity_level = 3
-    options.intra_op_num_threads = threads
-    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-    return ort.InferenceSession(
-        str(MODEL_DIR / filename), sess_options=options, providers=["CPUExecutionProvider"]
-    )
+def _unit(vector: np.ndarray) -> np.ndarray:
+    length = np.linalg.norm(vector)
+    if not np.isfinite(length) or length < 1e-6:
+        raise ValueError("Could not read the reference. Try a clearer, front-facing photo.")
+    return vector / length
 
 
 @dataclass
 class Portrait:
     identity: np.ndarray
+    parts: Parts | None = None
 
 
 @dataclass
@@ -63,49 +75,103 @@ class Prediction:
 
 
 class Synthesizer:
-    def __init__(self) -> None:
-        self.encoder = cpu_session("arcface_w600k_r50.onnx", PROCESSING_THREADS)
-        self.generator = cpu_session("inswapper_128.onnx", SYNTHESIS_THREADS)
+    def __init__(self, device: Device = CPU) -> None:
+        self.device = device
+        enhance = enhancement_available()
+        if device.hybrid and not enhance:
+            raise DeviceError("Hybrid processing requires the local enhancer")
+        self.encoder = session("arcface_w600k_r50.onnx", PROCESSING_THREADS)
+        generator_device = CPU if device.hybrid else device
+        self.generator = session("inswapper_128.onnx", SYNTHESIS_THREADS, generator_device)
         # The projection is InSwapper's final ONNX initializer, stored separately
         # because ONNX Runtime removes unused tensors when loading the graph.
         self.projection = np.load(MODEL_DIR / "inswapper_projection.npy", allow_pickle=False)
         self.enhancer = None
-        enhancer_file = "realesr-general-x4v3.onnx"
-        if ENHANCE_FACE and (MODEL_DIR / enhancer_file).is_file():
+        if enhance:
             try:
-                self.enhancer = cpu_session(enhancer_file, SYNTHESIS_THREADS)
+                self.enhancer = session(ENHANCER_FILE.name, SYNTHESIS_THREADS, device)
+            except DeviceError:
+                raise
             except Exception:
                 logging.exception("Could not load the optional face upscaler")
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Synthesis")
         self._pending: Future | None = None
 
+    def _descriptor(self, crop: np.ndarray) -> np.ndarray:
+        tensor = crop.transpose(2, 0, 1)[None].astype(np.float32) / 127.5 - 1
+        # Average normalized descriptors, keeping the original view dominant
+        # so small pose or lighting differences do not overpower asymmetry.
+        primary = _unit(self.encoder.run(None, {"input": tensor})[0])
+        mirrored = _unit(self.encoder.run(None, {"input": tensor[:, :, :, ::-1].copy()})[0])
+        return _unit((0.75 * primary + 0.25 * mirrored) @ self.projection)
+
     def encode(self, rgb: np.ndarray, points: np.ndarray) -> Portrait:
         crop, _ = aligned_face(rgb, points, 112)
-        tensor = crop.transpose(2, 0, 1)[None].astype(np.float32) / 127.5 - 1
-        embedding = self.encoder.run(None, {"input": tensor})[0]
-        identity = embedding @ self.projection
-        identity /= np.linalg.norm(identity)
-        return Portrait(identity)
+        return Portrait(self._descriptor(crop))
+
+    def _identity(self, live: np.ndarray, portrait: Portrait, pose: Pose) -> np.ndarray:
+        # The aligned 128 px input already contains the 112 px encoder crop.
+        # Remove a small part of the camera identity in descriptor space,
+        # leaving the stored reference and the live expression untouched.
+        angle = max(abs(pose.yaw), abs(pose.pitch))
+        weight = min(0.3, LIVE_IDENTITY_SUPPRESSION) * np.clip((40 - angle) / 20, 0, 1)
+        if weight <= 0:
+            return portrait.identity
+        camera = self._descriptor(live[:112, 8:120])
+        return _unit(portrait.identity - np.float32(weight) * camera)
 
     def _generate(
         self, live: np.ndarray, aligned: np.ndarray, portrait: Portrait, pose: Pose
     ) -> Prediction:
-        tensor = live.transpose(2, 0, 1)[None].astype(np.float32) / 255
-        inputs = {"target": tensor, "source": portrait.identity}
-        generated = self.generator.run(None, inputs)[0]
+        adjusted = normalize_light(live)
+        tensor = adjusted.transpose(2, 0, 1)[None].astype(np.float32) / 255
+        inputs = {"target": tensor, "source": self._identity(adjusted, portrait, pose)}
+        generated = run(self.generator, None, inputs)[0]
+        if self.device.index is not None and not self.device.hybrid and GPU_IDENTITY_REFINEMENT > 0:
+            # A second application reduces the live person's residual features.
+            # Only the faster profile pays for a second pass on every refresh.
+            inputs["target"] = np.clip(generated, 0, 1)
+            refined = run(self.generator, None, inputs)[0]
+            generated += min(1.0, GPU_IDENTITY_REFINEMENT) * (refined - generated)
         rgb = np.clip(generated[0].transpose(1, 2, 0) * 255, 0, 255).astype(np.uint8)
-        lighting = cv2.addWeighted(live, 1 - SKIN_TONE_MATCH, rgb, SKIN_TONE_MATCH, 0)
+        lighting = cv2.addWeighted(adjusted, 1 - SKIN_TONE_MATCH, rgb, SKIN_TONE_MATCH, 0)
         # Keep landmarks and illumination in the network's 128 px coordinates.
         # Only the texture needs to be enhanced, once per neural update.
         if self.enhancer is not None:
             try:
-                enhanced = self.enhancer.run(None, {"input": np.clip(generated, 0, 1)})[0]
-                rgb = np.ascontiguousarray(
-                    np.clip(enhanced[0].transpose(1, 2, 0) * 255, 0, 255), dtype=np.uint8
-                )
+                base = np.clip(generated, 0, 1)
+                enhanced = run(self.enhancer, None, {"input": base})[0]
+                if self.device.index is not None:
+                    # Undo the flip before averaging to suppress directional
+                    # enhancement artifacts around eyebrows and facial hair.
+                    flipped = run(self.enhancer, None, {"input": base[:, :, :, ::-1].copy()})[0]
+                    enhanced = 0.5 * (enhanced + flipped[:, :, :, ::-1])
+                # Suppress extreme light/dark streaks introduced by the
+                # upscaler in hair and brows. Preserve ordinary fine detail.
+                fine = enhanced[0].transpose(1, 2, 0) * 255
+                coarse = cv2.resize(rgb, (fine.shape[1], fine.shape[0]), interpolation=cv2.INTER_CUBIC)
+                change = cv2.cvtColor(fine - coarse, cv2.COLOR_RGB2GRAY)
+                excess = change - np.clip(change, -20, 20)
+                fine -= 0.8 * excess[:, :, None]
+                rgb = np.ascontiguousarray(np.clip(fine, 0, 255), dtype=np.uint8)
+            except DeviceError:
+                raise
             except Exception:
                 logging.exception("Face enhancement failed, using native resolution")
                 self.enhancer = None
+        if adjusted is not live:
+            # Return the generated residual to camera exposure. Applying
+            # corrected intensities directly would create a bright mask.
+            original = cv2.cvtColor(live, cv2.COLOR_RGB2GRAY)
+            corrected = cv2.cvtColor(adjusted, cv2.COLOR_RGB2GRAY)
+            gain = float(np.clip(original.std() / max(1, corrected.std()), 0.05, 1.3))
+            # Restore local exposure, including a shadow on just one cheek.
+            # If generation leaves a pixel unchanged, this returns exactly
+            # its camera value even when the exposure curve was nonlinear.
+            offset = live - gain * adjusted.astype(np.float32)
+            lighting = cv2.addWeighted(lighting, gain, offset, 1, 0, dtype=cv2.CV_8U)
+            offset = cv2.resize(offset, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_CUBIC)
+            rgb = cv2.addWeighted(rgb, gain, offset, 1, 0, dtype=cv2.CV_8U)
         return Prediction(rgb, aligned, lighting, pose)
 
     def update(
@@ -119,7 +185,7 @@ class Synthesizer:
                 return None
             finished, self._pending = self._pending, None
             prediction = finished.result()
-        crop, aligned = aligned_face(rgb, points, 128)
+        crop, aligned = aligned_face(rgb, points, 128, pose)
         self._pending = self._pool.submit(self._generate, crop, aligned, portrait, pose)
         return prediction
 

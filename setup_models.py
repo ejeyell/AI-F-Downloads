@@ -13,6 +13,11 @@ from config import ENHANCE_FACE, MODEL_DIR
 
 FACEFUSION = "https://huggingface.co/facefusion/models-3.0.0/resolve/728b9659bd9691bf32cbf7f61af478d94b7ba81e"
 MODELS = {
+    "selfie_multiclass.onnx": (
+        "https://huggingface.co/senty-au/selfie_multiclass_256x256-ONNX/resolve/"
+        "6db8421a7150ac20558f2c24675078eb3a1a04d0/onnx/model.onnx",
+        "35ec1ecd9ee7f85073c99c00020b7f6751b69506eeacf683bc8665f6117f85b0",
+    ),
     "yunet.onnx": (
         "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/"
         "face_detection_yunet/face_detection_yunet_2026may.onnx",
