@@ -56,7 +56,9 @@ def _fit_frame(frame: QPixmap, size: QSize) -> QImage:
     result = QImage(size, QImage.Format.Format_RGB32)
     pixels = np.frombuffer(source.constBits(), np.uint8).reshape(source.height(), -1, 4)
     output = np.frombuffer(result.bits(), np.uint8).reshape(size.height(), -1, 4)
-    method = cv2.INTER_AREA if size.width() * 2 <= source.width() else cv2.INTER_CUBIC
+    # Average the camera pixels covered by each display pixel even for a
+    # small reduction. Cubic point sampling can shimmer as fine edges move.
+    method = cv2.INTER_AREA if size.width() < source.width() else cv2.INTER_CUBIC
     cv2.resize(pixels, size.toTuple(), dst=output, interpolation=method)
     return result
 

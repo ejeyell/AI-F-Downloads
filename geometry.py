@@ -49,6 +49,11 @@ def surface_map(target: np.ndarray, source: np.ndarray, size: tuple[int, int],
     visible = (area < -0.05) & (source_area < -0.025)
     if visible.sum() < 80:
         return None
+    # A sliver of nearly hidden skin cannot supply a whole cheek on a turn.
+    # Compare each triangle to the typical magnification of this same view.
+    ratio = source_area / np.minimum(area, -0.05)
+    typical = np.median(ratio[visible])
+    visible &= (ratio > typical / 6) & (ratio < typical * 6)
     low = np.clip(np.ceil(dst.min(axis=1)), 0, side).astype(np.int32)
     high = np.clip(np.floor(dst.max(axis=1)) + 1, 0, side).astype(np.int32)
     spans = np.maximum(high - low, 0)
@@ -78,7 +83,9 @@ def surface_map(target: np.ndarray, source: np.ndarray, size: tuple[int, int],
     field[y[inside], x[inside], 2] = 1
     # Normalize at holes and outer edges so missing samples never drag
     # texture toward (0, 0). Fade to the camera at occlusion boundaries.
-    field = cv2.GaussianBlur(field, (3, 3), 0.65)
+    # Interpolate the weighted coordinates and their coverage together.
+    # Dividing earlier lets a missing neighbor pull the texture to a corner.
+    field = cv2.resize(cv2.GaussianBlur(field, (3, 3), 0.65), size)
     field[:, :, :2] /= np.maximum(field[:, :, 2:], 1e-5)
     alpha = np.clip((field[:, :, 2] - 0.45) / 0.55, 0, 1)
-    return cv2.resize(field[:, :, :2], size), cv2.resize(alpha, size)
+    return np.ascontiguousarray(field[:, :, :2]), alpha

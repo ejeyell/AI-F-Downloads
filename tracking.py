@@ -6,7 +6,8 @@ from math import atan2, degrees, hypot
 import cv2
 import numpy as np
 
-from config import AUTO_LIGHTING
+from config import AUTO_LIGHTING, TRACKING_RESPONSE
+from geometry import TRIANGLES
 
 
 @dataclass(frozen=True)
@@ -46,7 +47,9 @@ def head_pose(mesh: np.ndarray) -> Pose | None:
 
 def tracking_box(points: np.ndarray) -> np.ndarray:
     """Recenter the mesh crop even when the detector loses a turned face."""
-    x, y, w, h = cv2.boundingRect(points[:468])
+    # Integer boxes can move a whole pixel on a stationary face.
+    x, y = points[:468].min(axis=0)
+    w, h = np.ptp(points[:468], axis=0)
     # Eye separation collapses in profile. Use the forehead/chin axis to
     # stabilize roll as the far eye disappears behind the bridge of the nose.
     across = points[263] - points[33]
@@ -55,6 +58,45 @@ def tracking_box(points: np.ndarray) -> np.ndarray:
     weight = np.clip((np.linalg.norm(across) / length - 0.12) / 0.24, 0, 1)
     direction = weight * across + (1 - weight) * np.float32([down[1], -down[0]]) * 0.5
     return np.float32([x, y, w, h, *points[33], *(points[33] + direction)])
+
+
+# For each vertex, collect the movement of its neighbors on the face surface.
+# Only use connections within a triangle, never across the open mouth.
+_VERTICES = TRIANGLES.ravel()
+_NEIGHBORS = np.roll(TRIANGLES, 1, axis=1).ravel()
+_COUNTS = np.maximum(np.bincount(_VERTICES, minlength=468), 1)[:, None]
+
+
+def stabilize_mesh(measured: np.ndarray, predicted: np.ndarray,
+                   features: list[list[int]]) -> np.ndarray:
+    """Filter small errors after compensating for measured head motion."""
+    size = max(1, np.linalg.norm(predicted[10] - predicted[152]))
+    delta = measured - predicted
+    # A mistracked point can pull a cheek or a lip across the face. Correct
+    # isolated spikes, but keep changes shared by a moving group of points.
+    neighbors = np.stack([np.bincount(_VERTICES, delta[_NEIGHBORS, axis], minlength=468)
+                          for axis in range(3)], axis=1) / _COUNTS
+    error = np.linalg.norm(delta[:468] - neighbors, axis=1)
+    # Do not spread one bad measurement to its stationary neighbors.
+    spikes = np.flatnonzero((error > size * 0.045) &
+                            (np.linalg.norm(delta[:468], axis=1) > np.linalg.norm(neighbors, axis=1)))
+    delta[spikes] = neighbors[spikes]
+
+    # Slow down subpixel fluctuations. A genuine change of expression quickly
+    # takes full weight, even when just one lid or lip starts moving.
+    motion = np.linalg.norm(delta[:, :2], axis=1) / size
+    floor = float(np.clip(TRACKING_RESPONSE, 0.05, 1))
+    weight = floor + (1 - floor) * np.minimum(1, (motion / 0.022) ** 2)
+    for ids in features:
+        speed = np.sqrt(np.mean(motion[ids] ** 2))
+        response = floor + (1 - floor) * min(1, (speed / 0.012) ** 2)
+        weight[ids] = np.maximum(weight[ids], response)
+    result = predicted + weight[:, None] * delta
+    # Depth is noisier than image position. Smooth it independently so the
+    # selected head angle stays steady without delaying a deliberate turn.
+    depth_speed = np.mean(np.abs(delta[:468, 2])) / size
+    result[:, 2] = predicted[:, 2] + max(floor, min(1, depth_speed / 0.018)) * delta[:, 2]
+    return result
 
 
 def normalize_light(rgb: np.ndarray, *, local: bool = False) -> np.ndarray:
@@ -93,13 +135,26 @@ def follow_motion(old: np.ndarray, new: np.ndarray, mesh: np.ndarray) -> np.ndar
     ids = [10, 67, 297, 70, 105, 107, 336, 334, 300, 33, 133, 263, 362,
            168, 1, 98, 327, 234, 454, 50, 280, 61, 291, 152, 172, 397, 4, 195]
     start = mesh[ids, :2].copy()
+    # Restrict the optical-flow pyramids to the head and a motion margin.
+    # Keep the same origin in both frames and restore camera coordinates
+    # before fitting the transform, including when a cheek is clipped.
+    h, w = old.shape
+    margin = max(48, int(np.ptp(start, axis=0).max() * 0.35))
+    x, y, width, height = cv2.boundingRect(start)
+    left, top = max(0, x - margin), max(0, y - margin)
+    right, bottom = min(w, x + width + margin), min(h, y + height + margin)
+    if right - left < 32 or bottom - top < 32:
+        return None
+    old, new = old[top:bottom, left:right], new[top:bottom, left:right]
+    origin = np.float32([left, top])
+    start -= origin
     finish, ok, err = cv2.calcOpticalFlowPyrLK(old, new, start, None, maxLevel=2)
     back, seen, _ = cv2.calcOpticalFlowPyrLK(new, old, finish, None, maxLevel=2)
     consistent = np.linalg.norm(start - back, axis=1) < 1.8
     good = (ok[:, 0] != 0) & (seen[:, 0] != 0) & consistent & (err[:, 0] < 25)
     if good.sum() < 10:
         return None
-    transform, inliers = cv2.estimateAffinePartial2D(start[good], finish[good])
+    transform, inliers = cv2.estimateAffinePartial2D(start[good] + origin, finish[good] + origin)
     if transform is None or inliers.sum() < max(9, 0.60 * good.sum()):
         return None
     scale = np.linalg.norm(transform[0, :2])

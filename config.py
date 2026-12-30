@@ -3,7 +3,7 @@
 from pathlib import Path
 
 APP_NAME = "AI Face Camera"
-APP_VERSION = "0.1.7"
+APP_VERSION = "0.1.8"
 
 # Window dimensions in Qt's device-independent pixels.
 WINDOW_SIZE = (1120, 740)
@@ -73,12 +73,15 @@ COLOR_TRANSFER = 0.62  # 0 to 1. Keep the live lighting, shading and fabric text
 SEGMENT_INTERVAL = 0.25  # minimum seconds between background mask updates
 # A full detector pass periodically corrects drift from landmark tracking.
 DETECTION_INTERVAL = 5  # processed frames
+# Fraction of small landmark changes to accept per frame. Lower values steady
+# the image. Head movement, speech and blinks can still update immediately.
+TRACKING_RESPONSE = 0.18  # 0.05 to 1.0
 # Use the local Real-ESRGAN model for a 512 px face crop when available.
 ENHANCE_FACE = True
 ENHANCER_FILE = MODEL_DIR / "realesr-general-x4v3.onnx"
 # Detail controls for the AI preview only (0 to 1). Lower these if your
 # camera has noticeable low-light noise or its own sharpening filter.
-FACE_SHARPNESS = 0.50  # Local contrast on generated features.
+FACE_SHARPNESS = 0.35  # Local contrast on generated features.
 LIVE_TEXTURE = 0.85  # Fine luminance detail from the current camera frame.
 
 # Width of the gradual transition at the face boundary, relative to face width.

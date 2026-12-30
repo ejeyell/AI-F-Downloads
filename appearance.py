@@ -98,7 +98,7 @@ def transfer(rgb, points, pose: Pose, reference: Parts, live: Parts, mode: str):
     # Suppress stale pixels after motion, particularly at the hair silhouette.
     error = cv2.cvtColor(cv2.absdiff(image, _warp(live.image, movement)), cv2.COLOR_RGB2GRAY)
     trust = np.clip((60 - error.astype(np.float32)) / 44, 0, 1)
-    correction = np.zeros_like(image, np.float32)
+    shifts = np.zeros((3, 4), np.float32)
     skin = live.colors[SKIN]
     ref_skin = reference.colors[SKIN]
     # Hair or skin adjustments should never light up a dark room or
@@ -115,7 +115,11 @@ def transfer(rgb, points, pose: Pose, reference: Parts, live: Parts, mode: str):
         else:
             tone = _relative_tone(reference.colors[part], ref_skin)
             shift = np.clip(tone * (skin + 12) - 12 - live.colors[part], -85, 85)
-        correction += masks[:, :, part - 1, None] * shift
+        shifts[:, part - 1] = shift
+
+    # Combine the four masks in one pass instead of allocating a full
+    # color image for each material on every camera frame.
+    correction = cv2.transform(masks, shifts)
 
     if HAIR in reference.colors and HAIR in live.colors:
         # Add only the reference hair's local strand contrast, restricted to
@@ -126,9 +130,11 @@ def transfer(rgb, points, pose: Pose, reference: Parts, live: Parts, mode: str):
         strands = np.clip(strands, -25, 25) * reference.masks[:, :, HAIR - 1]
         strength = max(0, 1 - max(abs(pose.yaw), abs(pose.pitch)) / 55)
         texture = _warp(strands, alignment) * masks[:, :, HAIR - 1]
-        correction += (strength * texture)[:, :, None]
+        detail = strength * texture
+        correction += cv2.merge((detail, detail, detail))
 
-    correction *= (trust * COLOR_TRANSFER * exposure)[:, :, None]
+    gain = trust * COLOR_TRANSFER * exposure
+    correction *= cv2.merge((gain, gain, gain))
     field = cv2.resize(correction, (rgb.shape[1], rgb.shape[0]))
     cv2.add(rgb, field, dst=rgb, dtype=cv2.CV_8U)
 

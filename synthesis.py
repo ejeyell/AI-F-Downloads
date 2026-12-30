@@ -41,6 +41,21 @@ def _camera_support(shape: tuple[int, int], transform: np.ndarray, size: int) ->
     return fade * fade * (3 - 2 * fade)
 
 
+def _sample_crop(rgb: np.ndarray, transform: np.ndarray, size: int) -> np.ndarray:
+    """Integrate each model pixel over its footprint in the camera image."""
+    scale = np.linalg.norm(transform[0, :2])
+    # Single-point sampling aliases eyelashes and stubble on large faces.
+    # Keep the original pixel centers when taking several samples per axis.
+    factor = min(4, max(1, int(np.ceil(0.9 / max(scale, 1e-5)))))
+    matrix = transform * factor
+    matrix[:, 2] += (factor - 1) * 0.5
+    crop = cv2.warpAffine(rgb, matrix, (size * factor, size * factor),
+                          flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    if factor > 1:
+        crop = cv2.resize(crop, (size, size), interpolation=cv2.INTER_AREA)
+    return crop
+
+
 def aligned_face(rgb: np.ndarray, points: np.ndarray, size: int,
                  pose: Pose | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     # Use eye corners for alignment so looking sideways doesn't shift the head.
@@ -64,8 +79,7 @@ def aligned_face(rgb: np.ndarray, points: np.ndarray, size: int,
         scale = min(1.0, (size - 6) / max(1, (high - low).max()))
         transform *= scale
         transform[:, 2] += np.clip(np.zeros(2), 3 - low * scale, size - 3 - high * scale)
-    crop = cv2.warpAffine(rgb, transform, (size, size), flags=cv2.INTER_CUBIC,
-                          borderMode=cv2.BORDER_REPLICATE)
+    crop = _sample_crop(rgb, transform, size)
     # Replication gives the network a complete input. Remember which pixels
     # were padding so they cannot follow a cached face back into the frame.
     support = _camera_support(rgb.shape[:2], transform, size) if pose is not None else None

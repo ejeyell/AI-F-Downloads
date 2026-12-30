@@ -34,7 +34,7 @@ from devices import CPU, Device
 from geometry import reflect, surface_map
 from inference import session
 from synthesis import Portrait, Prediction, Synthesizer
-from tracking import Pose, follow_motion, head_pose, normalize_light, tracking_box
+from tracking import Pose, follow_motion, head_pose, normalize_light, stabilize_mesh, tracking_box
 
 
 # MediaPipe landmark indices around the outline, brows, eyes, nose and lips.
@@ -81,7 +81,6 @@ class FaceEngine:
         self.synthesizer: Synthesizer | None = None
         self.appearance = Appearance()
         self._portrait: Portrait | None = None
-        self._previous: np.ndarray | None = None
         self._views: list[Prediction] = []
         self._tracked_frames = 0
         self._prediction: Prediction | None = None
@@ -97,7 +96,8 @@ class FaceEngine:
     def _detect(self, pixels: np.ndarray, size: int, *, recovery: bool = False) -> list[np.ndarray]:
         height, width = pixels.shape[:2]
         scale = size / max(width, height)
-        scaled = cv2.resize(pixels, (max(1, round(width * scale)), max(1, round(height * scale))))
+        scaled = cv2.resize(pixels, (max(1, round(width * scale)), max(1, round(height * scale))),
+                            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
         square = np.zeros((size, size, 3), np.uint8)
         square[:scaled.shape[0], :scaled.shape[1]] = cv2.cvtColor(scaled, cv2.COLOR_RGB2BGR)
         self.detector.setInputSize((size, size))
@@ -133,12 +133,12 @@ class FaceEngine:
         xy = cv2.transform(points[None, :, :2], cv2.invertAffineTransform(matrix))[0]
         return np.column_stack((xy, points[:, 2] / scale))
 
-    def _live_mesh(self, pixels: np.ndarray) -> np.ndarray | None:
-        previous = self._previous
+    def _live_mesh(self, pixels: np.ndarray, moved: np.ndarray | None = None) -> np.ndarray | None:
+        previous = self._last_mesh if moved is None else moved
         self._coasting = False
         tracked = None
         if previous is not None:
-            box = tracking_box(previous)
+            box = tracking_box(previous[:, :2])
             for flip in (self._reflected, not self._reflected):
                 candidate = self._mesh(pixels, box, 1.0, adjust_light=True, reflected=flip)
                 if candidate is not None and head_pose(candidate) is not None:
@@ -163,7 +163,22 @@ class FaceEngine:
                 frame = cv2.flip(frame, 1)
             size = PHOTO_DETECTION_SIZE if local else LIVE_DETECTION_SIZE
             faces = self._detect(frame, size, recovery=local or mirrored)
-            for face in sorted(faces, key=lambda f: f[2] * f[3], reverse=True)[:2]:
+            anchor = tracked if tracked is not None else moved
+            if anchor is None:
+                faces.sort(key=lambda f: f[2] * f[3], reverse=True)
+            else:
+                # Periodic detection should verify the track, not jump to a
+                # larger bystander or change the crop on a stationary face.
+                nose = anchor[1, :2].copy()
+                if mirrored:
+                    nose[0] = pixels.shape[1] - 1 - nose[0]
+                scale = np.linalg.norm(anchor[10] - anchor[152])
+                faces.sort(key=lambda f: np.linalg.norm(f[8:10] - nose))
+                faces = [f for f in faces if np.linalg.norm(f[8:10] - nose) < 0.32 * scale]
+                if tracked is not None and (not faces or
+                        np.linalg.norm(faces[0][8:10] - nose) < 0.10 * scale):
+                    return tracked
+            for face in faces[:2]:
                 mesh = self._mesh(frame, face, 1.0 if local or mirrored else 0.0)
                 if mirrored and mesh is not None:
                     mesh = reflect(mesh, pixels.shape[1])
@@ -174,12 +189,9 @@ class FaceEngine:
                 return tracked
         # Bridge only very short failures with measured movement. A blank
         # frame or scene change must never leave a frozen face on screen.
-        if self._last_mesh is not None and monotonic() - self._last_seen < TRACK_HOLD_SECONDS:
-            gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
-            moved = follow_motion(self._gray, gray, self._last_mesh)
-            if moved is not None:
-                self._coasting = True
-                return moved
+        if moved is not None and monotonic() - self._last_seen < TRACK_HOLD_SECONDS:
+            self._coasting = True
+            return moved
         return None
 
     def prepare(self, image: QImage) -> Portrait:
@@ -212,7 +224,6 @@ class FaceEngine:
     def reset(self) -> None:
         self.appearance.reset()
         self._portrait = None
-        self._previous = None
         self._gray = self._last_mesh = None
         self._coasting = False
         self._reflected = False
@@ -229,30 +240,21 @@ class FaceEngine:
         if self.synthesizer is not None:
             self.synthesizer.close()
 
-    def _track(self, points: np.ndarray) -> np.ndarray:
-        now = monotonic()
-        if self._previous is not None:
-            # Individual landmarks cross much of the image during a fast
-            # turn. Only clear learned angles if the entire head jumps.
-            old_size = np.ptp(self._previous[:468], axis=0).max()
-            size = np.ptp(points[:468], axis=0).max()
-            old_center = (self._previous[:468].min(axis=0) + self._previous[:468].max(axis=0)) / 2
-            center = (points[:468].min(axis=0) + points[:468].max(axis=0)) / 2
-            motion = np.linalg.norm(points - self._previous, axis=1, keepdims=True) / max(1, size)
-            jump = np.linalg.norm(center - old_center) > 0.30 * (size + old_size)
-            if jump or not 0.6 * old_size < size < 1.65 * old_size:
+    def _track(self, mesh: np.ndarray, moved: np.ndarray | None = None) -> np.ndarray:
+        previous = self._last_mesh if moved is None else moved
+        if previous is not None:
+            old_size = np.linalg.norm(previous[10] - previous[152])
+            size = np.linalg.norm(mesh[10] - mesh[152])
+            shift = np.linalg.norm(mesh[:468, :2].mean(axis=0) - previous[:468, :2].mean(axis=0))
+            if shift > 0.30 * (size + old_size) or not 0.6 * old_size < size < 1.65 * old_size:
                 self.reset()
             else:
-                # Let each lid, iris, lip and the nose respond together. Otherwise
-                # the slow points lag behind their neighbors during speech/blinks.
-                weight = np.clip(0.35 + 32 * motion, 0.35, 1)
-                for ids in FEATURES:
-                    response = min(1.0, 0.45 + 65 * float(motion[ids].mean()))
-                    weight[ids] = np.maximum(weight[ids], response)
-                points = self._previous + weight * (points - self._previous)
-        self._last_seen = now
-        self._previous = points
-        return points
+                stable = stabilize_mesh(mesh, previous, FEATURES)
+                if head_pose(stable) is not None:
+                    mesh = stable
+        self._last_seen = monotonic()
+        self._last_mesh = mesh
+        return mesh
 
     def _accept_prediction(self, fresh: Prediction) -> None:
         # When the head crosses the frame edge, keep a more complete view at
@@ -272,7 +274,11 @@ class FaceEngine:
         generated = self._mesh(fresh.pixels, box)
         if generated is not None and abs(fresh.pose.yaw) < 60 and abs(fresh.pose.pitch) < 48:
             features = (generated[:, :2] + 0.5) / ratio - 0.5
-            fresh.points = expression_points(fresh.points, features)
+            # A failed landmark fit on an enhanced texture must not drag
+            # the eye or mouth to the wrong location for a whole prediction.
+            errors = np.linalg.norm(features[ANCHORS] - fresh.points[ANCHORS], axis=1)
+            if np.median(errors) < 7 and errors.max() < 18:
+                fresh.points = expression_points(fresh.points, features)
         # A slow prediction belongs to the view that requested it. It can be
         # useful when the person turns back, even if it no longer fits now.
         others = [view for view in self._views if view.pose.distance(fresh.pose) > 8]
@@ -316,7 +322,19 @@ class FaceEngine:
         pixels = rgb_pixels(image)
         if self._portrait is not portrait or monotonic() - self._last_seen > VIEW_RETENTION_SECONDS:
             self.reset()
-        mesh = self._live_mesh(pixels)
+        gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
+        moved = None
+        if self._last_mesh is not None and monotonic() - self._last_seen < TRACK_HOLD_SECONDS:
+            moved = follow_motion(self._gray, gray, self._last_mesh)
+        mesh = self._live_mesh(pixels, moved)
+        if mesh is not None and moved is not None and not self._coasting:
+            # A single bad detection can be a valid-looking mesh on another
+            # face. Bridge that frame only while optical flow is trustworthy.
+            displacement = np.linalg.norm(mesh[:468, :2] - moved[:468, :2], axis=1)
+            if np.median(displacement) > 0.20 * np.linalg.norm(moved[10] - moved[152]):
+                if monotonic() - self._last_seen < TRACK_HOLD_SECONDS:
+                    mesh = moved
+                    self._coasting = True
         if mesh is None:
             sample = cv2.cvtColor(cv2.resize(pixels, (32, 32)), cv2.COLOR_RGB2GRAY)
             if sample.max() < 18:
@@ -324,14 +342,14 @@ class FaceEngine:
             if sample.min() > 238:
                 return image, "Reduce glare"
             return image, "Looking for a face"
+        if not self._coasting:
+            mesh = self._track(mesh, moved)
+            self._gray = gray
         pose = head_pose(mesh)
         if pose is None:
             return image, "Reacquiring face"
         points = mesh[:, :2].copy()
         if not self._coasting:
-            points = self._track(points)
-            self._gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
-            self._last_mesh = mesh
             self._portrait = portrait
             fresh = self.load_synthesizer().update(pixels, points, portrait, pose)
             if fresh is not None:
@@ -436,7 +454,13 @@ def _sampling_map(
     axis = (np.arange(side, dtype=np.float32) + 0.5) / side
     grid = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
     grid = (grid * np.float32(size) - 0.5) / scale
-    displacement = cv2.gemm(_radial_basis(grid, centers), weights[:count], 1, None, 0)
+    # Each grid column shares its horizontal distances and each row shares
+    # its vertical distances. Evaluate those only once per row or column.
+    dx2 = (grid[:side, 0, None] - centers[:, 0]) ** 2
+    dy2 = (grid[::side, 1, None] - centers[:, 1]) ** 2
+    basis = (dy2[:, None, :] + dx2[None, :, :]).reshape(-1, count)
+    basis *= cv2.log(basis + 1e-8)
+    displacement = cv2.gemm(basis, weights[:count], 1, None, 0)
     displacement += weights[count] + grid @ weights[count + 1:]
     displacement = displacement.reshape(side, side, 2)
     # Bound the two directional derivatives. Their combined norm stays below
@@ -493,7 +517,7 @@ def _face_masks(
     brows = np.zeros(shape, np.uint8)
     for arc in BROW_ARCS:
         curve = np.rint(local[arc] * 16).astype(np.int32)
-        cv2.polylines(brows, [curve], False, 65, max(2, round(width * 0.068)), shift=4)
+        cv2.polylines(brows, [curve], False, 92, max(2, round(width * 0.068)), shift=4)
     keep_live = cv2.GaussianBlur(brows, (0, 0), max(0.75, width * 0.018)).astype(np.float32) / 255
 
     # Keep the current pupils and mouth interior sharp between neural updates.
@@ -514,7 +538,7 @@ def _face_masks(
         else:
             iris = IRISES[index]
             gaze = np.linalg.norm(_gaze(local, contour, iris) - _gaze(source, contour, iris))
-            strength = min(1.0, max(0.24 + 5 * gaze, (0.22 - opening) * 10, change * 6))
+            strength = min(1.0, max(0.36 + 5 * gaze, (0.22 - opening) * 10, change * 6))
             padding = 0.012
         margin = max(1, round(width * min(0.08, 0.22 * change + padding)))
         # Subpixel coordinates avoid a one-pixel jump as the lips move slowly.
@@ -569,22 +593,34 @@ def _fine_detail(live: np.ndarray, warped: np.ndarray, local: np.ndarray) -> np.
     gray = cv2.cvtColor(warped, cv2.COLOR_RGB2GRAY)
     smooth = cv2.GaussianBlur(gray, (0, 0), radius)
     edges = cv2.subtract(gray, smooth, dtype=cv2.CV_32F)
-    sharpen = np.clip(edges, -14, 14) * FACE_SHARPNESS
 
     # Only carry the high-frequency part of the webcam signal. Allow more
     # detail along the lip line and around the nostrils than on flat skin.
     gray = cv2.cvtColor(live, cv2.COLOR_RGB2GRAY)
     smooth = cv2.GaussianBlur(gray, (0, 0), radius)
     texture = cv2.subtract(gray, smooth, dtype=cv2.CV_32F)
-    limits = np.full(gray.shape, 8, np.uint8)
+    limits = np.full(gray.shape, 10, np.uint8)
     for ids in (NOSE, OUTER_LIPS, *EYES):
         hull = cv2.convexHull(np.rint(local[ids]).astype(np.int32))
         cv2.fillConvexPoly(limits, hull, 20)
     limits = cv2.GaussianBlur(limits, (0, 0), radius * 2).astype(np.float32)
-    # Suppress double edges when the live and generated contours disagree.
-    texture = np.clip(texture, -limits, limits)
+    # Real fine detail in the camera frame helps distinguish strands of
+    # hair and skin texture from the upscaler's repeating patterns. Sharpen
+    # supported edges and soften isolated synthetic spikes on flat skin.
+    contrast = cv2.blur(np.abs(texture), (5, 5))
+    support = np.clip(contrast / 5, 0, 1)
+    support = np.maximum(support, (limits - 10) / 10)
+    sharpen = np.clip(edges, -14, 14) * support * FACE_SHARPNESS
+    sharpen -= np.clip(edges, -18, 18) * (1 - support) * 0.5
+    # Recover the slightly wider strands and creases lost in the small
+    # model crop. Limit this band to skin, away from moving feature edges.
+    wider = cv2.GaussianBlur(smooth, (0, 0), radius * 1.7)
+    band = cv2.subtract(smooth, wider, dtype=cv2.CV_32F)
+    texture += np.clip(band, -6, 6) * ((20 - limits) * 0.08)
+    # Suppress double edges on misaligned contours.
+    texture *= 0.95 + 0.35 * support
     texture[texture * edges < -8] *= 0.2
-    return sharpen + texture * LIVE_TEXTURE
+    return sharpen + np.clip(texture, -limits, limits) * LIVE_TEXTURE
 
 
 def _render_view(

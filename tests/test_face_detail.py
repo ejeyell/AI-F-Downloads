@@ -9,7 +9,7 @@ from face_swap import (
     BROWS, EYES, INNER_LIPS, IRISES, NOSE, OUTER_LIPS, OUTLINE, FaceEngine,
     _face_masks, _fine_detail, _gaze, _sampling_map, blend_face, expression_points,
 )
-from synthesis import Prediction, aligned_face
+from synthesis import Prediction, _sample_crop, aligned_face
 from tracking import Pose
 
 
@@ -37,6 +37,38 @@ def landmarks() -> np.ndarray:
 
 
 class FaceDetailTests(unittest.TestCase):
+    def test_reducing_a_large_face_averages_detail_without_pixel_phase_flicker(self):
+        # Single point sampling turns alternating fine lines into a solid
+        # dark or light patch depending on a one-pixel camera movement.
+        stripes = np.tile(np.uint8([0, 255]), (520, 260))
+        rgb = np.repeat(stripes[:, :, None], 3, axis=2)
+        for shift in (0, 1):
+            matrix = np.float32([[0.25, 0, -(4 + shift) / 4], [0, 0.25, -1]])
+            crop = _sample_crop(rgb, matrix, 128)
+            np.testing.assert_allclose(crop, 127.5, atol=1)
+        identity = np.eye(2, 3, dtype=np.float32)
+        np.testing.assert_array_equal(_sample_crop(rgb, identity, 128), rgb[:128, :128])
+
+    def test_flat_skin_does_not_amplify_false_upscaler_patterns(self):
+        skin = np.full((200, 200, 3), 120, np.uint8)
+        generated = skin.copy()
+        generated[::2] += 14
+        change = _fine_detail(skin, generated, landmarks())
+        region = np.s_[90:110, 45:58]
+        raw = generated[region][..., 0]
+        self.assertLess((raw + change[region]).std(), raw.std() * 0.8)
+
+    def test_misplaced_generated_features_cannot_move_the_live_face(self):
+        points = landmarks() * 0.6
+        pixels = np.zeros((128, 128, 3), np.uint8)
+        prediction = Prediction(pixels, points.copy(), pixels, Pose(0, 0))
+        engine = Mock(_views=[])
+        bad_fit = points.copy()
+        bad_fit[INNER_LIPS] += 24
+        engine._mesh.return_value = bad_fit
+        FaceEngine._accept_prediction(engine, prediction)
+        np.testing.assert_array_equal(prediction.points, points)
+
     def test_color_follows_each_cheek_without_washing_out_the_center(self):
         points = landmarks()
         pose = Pose(0, 0)

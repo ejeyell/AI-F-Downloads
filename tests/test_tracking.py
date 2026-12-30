@@ -1,15 +1,16 @@
 """Angle, lighting and coverage regressions without a camera or ONNX weights."""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
 
 from appearance import ANCHORS, Parts, _parts, transfer
-from config import MODEL_DIR
+from config import DETECTION_INTERVAL, MODEL_DIR
+from face_swap import EYES, FEATURES, INNER_LIPS, FaceEngine
 from geometry import reflect, surface_map
-from tracking import Pose, follow_motion, head_pose, normalize_light
+from tracking import Pose, follow_motion, head_pose, normalize_light, stabilize_mesh, tracking_box
 
 
 def face():
@@ -21,6 +22,47 @@ def face():
 
 
 class TrackingTests(unittest.TestCase):
+    def test_subpixel_tracking_box_moves_continuously(self):
+        coords = face()[:, :2]
+        a = tracking_box(coords)
+        b = tracking_box(coords + np.float32([0.25, -0.3]))
+        np.testing.assert_allclose(b - a, [0.25, -0.3, 0, 0, 0.25, -0.3, 0.25, -0.3], atol=3e-5)
+
+    def test_stabilization_follows_motion_but_reduces_jitter_and_spikes(self):
+        moved = face() + np.float32([19, -7, 0])
+        detected = moved + np.random.default_rng(4).normal(0, 0.25, moved.shape).astype(np.float32)
+        detected[1, 0] += 55
+        result = stabilize_mesh(detected, moved, FEATURES)
+        self.assertLess(np.abs(result - moved).max(), 0.5)
+        self.assertLess((result - moved).std(), 0.10)
+        self.assertIsNotNone(head_pose(result))
+
+    def test_blinks_and_speech_are_not_held_back_by_stabilization(self):
+        initial = face()
+        current = initial.copy()
+        lid = EYES[0][1:8]
+        lower_lip = INNER_LIPS[11:]
+        current[lid, 1] += 5
+        current[lower_lip, 1] += 8
+        result = stabilize_mesh(current, initial, FEATURES)
+        np.testing.assert_allclose(result[lid], current[lid], atol=0.1)
+        np.testing.assert_allclose(result[lower_lip], current[lower_lip], atol=0.1)
+
+    def test_periodic_detection_keeps_the_current_face_with_a_larger_bystander(self):
+        mesh = face()
+        engine = Mock(_last_mesh=mesh, _reflected=False, _tracked_frames=DETECTION_INTERVAL)
+        engine._mesh.return_value = mesh.copy()
+        nearby = np.zeros(14, np.float32)
+        nearby[2:4] = 150
+        nearby[8:10] = mesh[1, :2]
+        distant = nearby.copy()
+        distant[2:4] = 250
+        distant[8] += 280
+        engine._detect.return_value = [distant, nearby]
+        result = FaceEngine._live_mesh(engine, np.full((480, 640, 3), 128, np.uint8))
+        engine._mesh.assert_called_once()
+        np.testing.assert_array_equal(result, mesh)
+
     def test_mirror_preserves_left_right_and_depth(self):
         mesh = face()
         flipped = reflect(mesh, 256)
