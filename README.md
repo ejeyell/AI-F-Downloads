@@ -1,7 +1,7 @@
 <h1>NOTE: Not perfect due to lack of GPU power</h1>
 
 <hr>
-# AI Face Camera 0.1.6
+# AI Face Camera 0.1.7
 
 note: This application is fully built by AI
 
@@ -9,6 +9,7 @@ note: This application is fully built by AI
 
 | Version | Highlights | Download |
 | --- | --- | --- |
+| 0.1.7 | Matches skin color at face edges and prevents stretched pixels when a face moves out of frame and back. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.7/AI-Face-Camera-0.1.7-Windows-x64.zip) |
 | 0.1.6 | Better face blending, GPU selection, profile and tilt tracking, lighting correction, and Head and Person coverage. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.6/AI-Face-Camera-0.1.6-Windows-x64.zip) |
 | 0.1.5 | Sharper previews and improved live eye, lip and nose tracking. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.5/AI-Face-Camera-0.1.5-Windows-x64.zip) |
 
@@ -30,6 +31,8 @@ Double-click **AI Face Camera** (`AI Face Camera.lnk`) in the project folder. Th
 4. Use **Replace image** to switch portraits or **Remove** to turn the effect off. If a replacement fails validation, the previous portrait stays active.
 
 The Original camera header shows the delivered resolution and capture FPS. Stop the camera to change resolution or devices. If a requested size is unavailable, the app uses the closest advertised format.
+
+The edge blend follows the local skin color on each side of your face. When you move partly out of frame, the app keeps a recent complete view at the same angle if available. Otherwise newly visible areas show the live camera until a fresh prediction is ready.
 
 ## Choose coverage
 

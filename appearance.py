@@ -57,7 +57,8 @@ def _parts(image, anchors, logits):
     subject = components[y, x]
     if not subject:
         return None
-    labels[components != subject] = 0
+    foreground = (components == subject).astype(np.uint8)
+    labels[foreground == 0] = 0
     confidence = np.exp(logits - logits.max(axis=2, keepdims=True))
     confidence /= confidence.sum(axis=2, keepdims=True)
     masks = np.zeros((SIDE, SIDE, 4), np.float32)
@@ -70,7 +71,15 @@ def _parts(image, anchors, logits):
         masks[:, :, part - 1] = selected * np.clip((confidence[:, :, part] - 0.45) * 3, 0, 1)
     if SKIN not in colors:
         return None
-    return Parts(anchors, cv2.GaussianBlur(masks, (5, 5), 1.0), colors, image)
+    # Blend between materials inside the subject. A symmetric blur alone
+    # leaks hair/skin color onto the background and leaves a straight line
+    # when an older mask moves away from the edge of the frame.
+    masks = cv2.GaussianBlur(masks, (5, 5), 1.0)
+    padded = cv2.copyMakeBorder(foreground, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    distance = cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1]
+    fade = np.clip((distance - 1) / 3, 0, 1)
+    masks *= (fade * fade * (3 - 2 * fade))[:, :, None]
+    return Parts(anchors, masks, colors, image)
 
 
 def _relative_tone(color, face):

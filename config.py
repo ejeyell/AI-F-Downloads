@@ -3,7 +3,7 @@
 from pathlib import Path
 
 APP_NAME = "AI Face Camera"
-APP_VERSION = "0.1.6"
+APP_VERSION = "0.1.7"
 
 # Window dimensions in Qt's device-independent pixels.
 WINDOW_SIZE = (1120, 740)
@@ -84,6 +84,9 @@ LIVE_TEXTURE = 0.85  # Fine luminance detail from the current camera frame.
 # Width of the gradual transition at the face boundary, relative to face width.
 # Use 0.12 to 0.25 for a narrower or wider transition.
 FACE_EDGE_FEATHER = 0.14
+# Radius for matching the nearby camera color along the face outline.
+# Smaller values follow local shadows more closely, larger ones smooth noise.
+EDGE_TONE_RADIUS = 0.045  # fraction of the face width
 # Lighting correction radius relative to face width. Smaller values follow more
 # of the webcam's local shadows, larger values retain more portrait shading.
 LIGHTING_RADIUS = 0.19

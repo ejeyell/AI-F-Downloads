@@ -7,9 +7,9 @@ import numpy as np
 
 from face_swap import (
     BROWS, EYES, INNER_LIPS, IRISES, NOSE, OUTER_LIPS, OUTLINE, FaceEngine,
-    _face_opacity, _fine_detail, _gaze, _sampling_map, expression_points,
+    _face_masks, _fine_detail, _gaze, _sampling_map, blend_face, expression_points,
 )
-from synthesis import Prediction
+from synthesis import Prediction, aligned_face
 from tracking import Pose
 
 
@@ -37,6 +37,74 @@ def landmarks() -> np.ndarray:
 
 
 class FaceDetailTests(unittest.TestCase):
+    def test_color_follows_each_cheek_without_washing_out_the_center(self):
+        points = landmarks()
+        pose = Pose(0, 0)
+        # Opposite color casts make a global color correction insufficient.
+        live = np.full((200, 200, 3), [165, 115, 82], np.uint8)
+        live[:, 100:] = [81, 93, 133]
+        lighting, aligned, support = aligned_face(live, points, 128, pose)
+        portrait = np.full_like(lighting, [205, 157, 128])
+        output = live.copy()
+        prediction = Prediction(portrait, aligned, lighting, pose, support)
+        self.assertTrue(blend_face(output, points, prediction, pose))
+        opacity, _ = _face_masks(points, aligned, live.shape[:2])
+        # Measure the visible part of the feather, away from eyes and lips.
+        rim = (opacity[96] > 0.25) & (opacity[96] < 0.50)
+        self.assertTrue(rim[:100].any() and rim[100:].any())
+        error = np.abs(output[96, rim].astype(int) - live[96, rim])
+        self.assertLess(error.max(), 7)
+        # Sample flat skin on each side, clear of the sharp lighting step
+        # where the texture pass intentionally keeps live contrast.
+        for x in (90, 110):
+            np.testing.assert_allclose(output[100, x], portrait[64, 64], atol=4)
+        np.testing.assert_array_equal(output[opacity == 0], live[opacity == 0])
+
+    def test_cropped_prediction_cannot_drag_padding_back_onto_the_face(self):
+        live = np.full((200, 200, 3), [168, 125, 95], np.uint8)
+        points = landmarks()
+        pose = Pose(0, 0)
+        for x, y, w, h in [(72, 0, 128, 200), (0, 0, 128, 200),
+                           (0, 72, 200, 128), (0, 0, 200, 128)]:
+            with self.subTest(x=x, y=y, w=w, h=h):
+                clipped = live[y:y+h, x:x+w]
+                shifted = points - np.float32([x, y])
+                lighting, aligned, support = aligned_face(clipped, shifted, 128, pose)
+                self.assertIsNotNone(support)
+                texture = np.full_like(lighting, [235, 145, 104])
+                texture[support == 0] = [0, 255, 255]
+                prediction = Prediction(texture, aligned, lighting, pose, support)
+                # While clipped, leave the outermost camera pixels intact.
+                edge = clipped.copy()
+                self.assertTrue(blend_face(edge, shifted, prediction, pose))
+                np.testing.assert_array_equal(edge[[0, -1]], clipped[[0, -1]])
+                np.testing.assert_array_equal(edge[:, [0, -1]], clipped[:, [0, -1]])
+                # On re-entry, masked pixels stay live until the next update.
+                output = live.copy()
+                self.assertTrue(blend_face(output, points, prediction, pose))
+                unseen = np.ones(live.shape[:2], bool)
+                unseen[y:y+h, x:x+w] = False
+                np.testing.assert_array_equal(output[unseen], live[unseen])
+                self.assertGreater(output[100, 100, 0], 210)
+
+    def test_complete_view_survives_clipping_and_mirror_flips_the_mask(self):
+        points = landmarks() * 0.6
+        pixels = np.zeros((128, 128, 3), np.uint8)
+        support = np.ones((128, 128), np.float32)
+        support[:, :54] = 0
+        pose = Pose(40, 0)
+        full = Prediction(pixels, points, pixels, pose)
+        partial = Prediction(pixels, points, pixels, pose, support)
+        engine = Mock(_views=[full], _prediction=None, _opposite=None)
+        engine._mesh.return_value = None
+        FaceEngine._accept_prediction(engine, partial)
+        self.assertIs(engine._views[0], full)
+        engine._views = [partial]
+        flipped = FaceEngine._select_view(engine, Pose(-40, 0))
+        np.testing.assert_array_equal(flipped.support, support[:, ::-1])
+        FaceEngine._accept_prediction(engine, full)
+        self.assertIs(engine._views[0], full)
+
     def test_enhancement_preserves_landmark_pixel_centers(self):
         points = landmarks() * 0.6
         lighting = np.zeros((128, 128, 3), np.uint8)
@@ -61,7 +129,7 @@ class FaceDetailTests(unittest.TestCase):
         live = source.copy()
         live[EYES[0], 1] = 76
         live[INNER_LIPS[11:], 1] += 16
-        opacity = _face_opacity(live, source, (200, 200))
+        opacity, _ = _face_masks(live, source, (200, 200))
         self.assertLess(opacity[76, 66], 0.05)
         self.assertLess(opacity[143, 100], 0.05)
         self.assertGreater(opacity[102, 100], 0.95)

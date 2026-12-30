@@ -10,6 +10,7 @@ from appearance import Appearance
 from config import (
     DEFAULT_COVERAGE,
     DETECTION_INTERVAL,
+    EDGE_TONE_RADIUS,
     FACE_CONFIDENCE,
     FACE_EDGE_FEATHER,
     FACE_SHARPNESS,
@@ -254,6 +255,14 @@ class FaceEngine:
         return points
 
     def _accept_prediction(self, fresh: Prediction) -> None:
+        # When the head crosses the frame edge, keep a more complete view at
+        # this angle. Tracking still moves that view with the current face.
+        coverage = fresh.face_coverage()
+        if coverage < 0.98 and any(
+            view.pose.distance(fresh.pose) <= 8 and view.face_coverage() > coverage + 0.02
+            for view in self._views
+        ):
+            return
         # Locate the synthesized features themselves. Their positions can
         # differ from the webcam's, even in the same aligned crop.
         # Sample the enhanced texture directly. Transform pixel centers back
@@ -283,7 +292,8 @@ class FaceEngine:
                 if self._opposite is None or self._opposite[0] is not source:
                     self._opposite = source, Prediction(
                         cv2.flip(source.pixels, 1), reflect(source.points, 128),
-                        cv2.flip(source.lighting, 1), Pose(-source.pose.yaw, source.pose.pitch)
+                        cv2.flip(source.lighting, 1), Pose(-source.pose.yaw, source.pose.pitch),
+                        None if source.support is None else cv2.flip(source.support, 1),
                     )
                 best = self._opposite[1]
                 distance = best.pose.distance(pose)
@@ -455,18 +465,28 @@ def _gaze(points: np.ndarray, eye: list[int], iris: list[int]) -> np.ndarray:
     return np.float32([offset @ across, offset @ down]) / max(1, across @ across)
 
 
-def _face_opacity(local: np.ndarray, source: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
-    """Feather inside the jaw and preserve live blinks, gaze and speech."""
+def _smoothstep(value: np.ndarray) -> np.ndarray:
+    t = np.clip(value, 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def _face_masks(
+    local: np.ndarray, source: np.ndarray, shape: tuple[int, int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return swap opacity and a separate mask for the portrait's interior."""
     width = np.linalg.norm(local[234] - local[454])
     mask = np.zeros(shape, np.uint8)
     upper_edge = local[BROWS] + (local[10] - local[152]) * 0.14
     boundary = np.vstack((upper_edge, local[OUTLINE], local[[1, 98, 327]]))
-    cv2.fillConvexPoly(mask, cv2.convexHull(np.rint(boundary).astype(np.int32)), 255)
+    cv2.fillConvexPoly(mask, cv2.convexHull(np.rint(boundary * 16).astype(np.int32)), 255, shift=4)
     # Keep the fade intact even where the jaw touches the crop boundary.
     padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
-    distance = cv2.distanceTransform(padded, cv2.DIST_L2, 3)[1:-1, 1:-1]
-    fade = np.clip((distance - 1) / max(1, width * FACE_EDGE_FEATHER), 0, 1)
-    opacity = fade * fade * (3 - 2 * fade)
+    distance = cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1]
+    fade = (distance - 1) / max(1, width * FACE_EDGE_FEATHER)
+    opacity = _smoothstep(fade)
+    # Continue matching the skin just inside the feather. Keep this separate
+    # from the eye and lip cutouts so a blink cannot change the skin tone.
+    interior = _smoothstep((fade - 0.25) / 1.6)
 
     # Retain some actual brow hairs and motion where enhancement tends to
     # create coarse streaks. Use a broader falloff here than on the eyelids.
@@ -502,35 +522,42 @@ def _face_opacity(local: np.ndarray, source: np.ndarray, shape: tuple[int, int])
         cv2.fillPoly(keep_live, [polygon], float(strength), shift=4)
         cv2.polylines(keep_live, [polygon], True, float(strength), margin, shift=4)
     keep_live = cv2.GaussianBlur(keep_live, (0, 0), max(0.6, width * 0.008))
-    return opacity * np.clip(1 - keep_live, 0, 1)
+    return opacity * np.clip(1 - keep_live, 0, 1), interior
 
 
 def _warp(image: np.ndarray, mapping: np.ndarray) -> np.ndarray:
-    return cv2.remap(image, mapping, None, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101)
+    return cv2.remap(image, mapping, None, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _mean_offset(weighted: np.ndarray, weights: np.ndarray, radius: float,
+                 size: tuple[int, int]) -> np.ndarray:
+    """Smooth only valid samples, with the same radius on both camera axes."""
+    width, height = size
+    field = cv2.GaussianBlur(
+        np.dstack((weighted, weights)), (0, 0), max(0.5, radius * weights.shape[1] / width),
+        sigmaY=max(0.5, radius * weights.shape[0] / height), borderType=cv2.BORDER_CONSTANT,
+    )
+    offset = field[:, :, :3] / np.maximum(field[:, :, 3:], 1e-5)
+    return cv2.resize(offset, size, interpolation=cv2.INTER_LINEAR)
 
 
 def _lighting_change(
-    live: np.ndarray, lighting: np.ndarray, warped: np.ndarray, opacity: np.ndarray
+    live: np.ndarray, lighting: np.ndarray, residual: np.ndarray, opacity: np.ndarray,
+    interior: np.ndarray, face_width: float,
 ) -> np.ndarray:
-    """Track how the light has changed since the network sampled the camera."""
-    height, width = opacity.shape
-    # Estimate the broad lighting difference on a small grid. Normalize by the
-    # blurred mask so hair, background and mouth interiors can't tint the skin.
-    size = (32, 32)
-    current = cv2.resize(live, size, interpolation=cv2.INTER_AREA)
-    weights = cv2.resize(opacity, size, interpolation=cv2.INTER_AREA)
+    """Track camera exposure in the center and match nearby skin around the rim."""
+    size = (live.shape[1], live.shape[0])
+    current = cv2.resize(live, (32, 32), interpolation=cv2.INTER_AREA)
+    weights = cv2.resize(opacity, (32, 32), interpolation=cv2.INTER_AREA)
     delta = cv2.subtract(current, lighting, dtype=cv2.CV_32F)
-    # Match the actual enhanced skin near the transition, including any
-    # color shift introduced by super-resolution. Keep the portrait shading
-    # in the center. Never copy sharp webcam contours into the correction.
-    enhanced = cv2.resize(warped, size, interpolation=cv2.INTER_AREA)
-    edge = np.clip((1 - weights) * 1.8, 0, 1)
-    delta += cv2.subtract(lighting, enhanced, dtype=cv2.CV_32F) * edge[:, :, None]
-    field = np.dstack((delta * weights[:, :, None], weights))
-    radius = max(0.5, size[0] * LIGHTING_RADIUS)
-    field = cv2.GaussianBlur(field, (0, 0), radius, sigmaY=radius * width / height)
-    offset = field[:, :, :3] / np.maximum(field[:, :, 3:], 1e-5)
-    return cv2.resize(offset, (width, height), interpolation=cv2.INTER_CUBIC)
+    broad = _mean_offset(delta * weights[:, :, None], weights, face_width * LIGHTING_RADIUS, size)
+
+    # Weight before shrinking. Otherwise a single pixel of background, hair
+    # or crop padding can change the color of a whole block of cheek pixels.
+    weights = cv2.resize(opacity, (48, 48), interpolation=cv2.INTER_AREA)
+    weighted = cv2.resize(residual * opacity[:, :, None], (48, 48), interpolation=cv2.INTER_AREA)
+    local = _mean_offset(weighted, weights, face_width * EDGE_TONE_RADIUS, size)
+    return cv2.blendLinear(broad, -local, interior, 1 - interior)
 
 
 def _fine_detail(live: np.ndarray, warped: np.ndarray, local: np.ndarray) -> np.ndarray:
@@ -598,17 +625,22 @@ def _render_view(
     warped = _warp(texture, (mapping + 0.5) * ratio - 0.5)
     lighting_map = cv2.resize(mapping, (32, 32), interpolation=cv2.INTER_AREA)
     lighting = _warp(prediction.lighting, lighting_map)
-    opacity = _face_opacity(local, prediction.points, region.shape[:2])
+    opacity, interior = _face_masks(local, prediction.points, region.shape[:2])
     # Fade at the edge of the predicted crop and as the view becomes too old
     # for this angle. Never extend a strip of edge pixels across the face.
     border = np.minimum(mapping, 127 - mapping)
-    opacity *= np.clip(np.minimum(border[:, :, 0], border[:, :, 1]) / 5, 0, 1)
-    opacity *= min(1, (REPROJECT_LIMIT - distance) / 10)
+    valid = _smoothstep((np.minimum(border[:, :, 0], border[:, :, 1]) - 1) / 6)
+    if prediction.support is not None:
+        valid *= cv2.remap(prediction.support, mapping, None, cv2.INTER_LINEAR)
     if visibility is not None:
-        opacity *= visibility
-    correction = _lighting_change(region, lighting, warped, opacity)
-    residual = cv2.subtract(warped, region, dtype=cv2.CV_32F) + correction
-    residual += _fine_detail(region, warped, local)[:, :, None]
+        valid *= visibility
+    opacity *= valid
+    interior *= valid
+    residual = cv2.subtract(warped, region, dtype=cv2.CV_32F)
+    face_width = float(np.linalg.norm(local[234] - local[454]))
+    residual += _lighting_change(region, lighting, residual, opacity, interior, face_width)
+    residual += (_fine_detail(region, warped, local) * interior)[:, :, None]
+    opacity *= min(1, (REPROJECT_LIMIT - distance) / 10)
     return opacity[:, :, None] * residual
 
 

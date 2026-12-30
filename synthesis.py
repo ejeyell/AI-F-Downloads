@@ -25,8 +25,24 @@ TEMPLATE = np.float32([
 ])
 
 
+def _camera_support(shape: tuple[int, int], transform: np.ndarray, size: int) -> np.ndarray | None:
+    """Mark the real camera samples in a crop, including after head roll."""
+    height, width = shape
+    inverse = cv2.invertAffineTransform(transform)
+    y, x = np.ogrid[:size, :size]
+    u = inverse[0, 0] * x + inverse[0, 1] * y + inverse[0, 2]
+    v = inverse[1, 0] * x + inverse[1, 1] * y + inverse[1, 2]
+    distance = np.minimum(np.minimum(u, width - 1 - u), np.minimum(v, height - 1 - v))
+    # Leave room for cubic interpolation, then fade in over six crop pixels.
+    inset = (distance - 2) * np.linalg.norm(transform[0, :2])
+    if inset.min() >= 6:
+        return None
+    fade = np.clip(inset / 6, 0, 1).astype(np.float32)
+    return fade * fade * (3 - 2 * fade)
+
+
 def aligned_face(rgb: np.ndarray, points: np.ndarray, size: int,
-                 pose: Pose | None = None) -> tuple[np.ndarray, np.ndarray]:
+                 pose: Pose | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     # Use eye corners for alignment so looking sideways doesn't shift the head.
     features = np.float32([
         points[[33, 133]].mean(axis=0), points[[362, 263]].mean(axis=0),
@@ -50,7 +66,10 @@ def aligned_face(rgb: np.ndarray, points: np.ndarray, size: int,
         transform[:, 2] += np.clip(np.zeros(2), 3 - low * scale, size - 3 - high * scale)
     crop = cv2.warpAffine(rgb, transform, (size, size), flags=cv2.INTER_CUBIC,
                           borderMode=cv2.BORDER_REPLICATE)
-    return crop, cv2.transform(points[None], transform)[0]
+    # Replication gives the network a complete input. Remember which pixels
+    # were padding so they cannot follow a cached face back into the frame.
+    support = _camera_support(rgb.shape[:2], transform, size) if pose is not None else None
+    return crop, cv2.transform(points[None], transform)[0], support
 
 
 def _unit(vector: np.ndarray) -> np.ndarray:
@@ -72,6 +91,15 @@ class Prediction:
     points: np.ndarray
     lighting: np.ndarray
     pose: Pose
+    support: np.ndarray | None = None
+
+    def face_coverage(self) -> float:
+        """Fraction of the mesh in view, ignoring padding around the head."""
+        if self.support is None:
+            return 1.0
+        samples = cv2.remap(self.support, self.points[:468, None, :], None, cv2.INTER_LINEAR,
+                            borderMode=cv2.BORDER_REPLICATE)
+        return float(samples.mean())
 
 
 class Synthesizer:
@@ -106,7 +134,7 @@ class Synthesizer:
         return _unit((0.75 * primary + 0.25 * mirrored) @ self.projection)
 
     def encode(self, rgb: np.ndarray, points: np.ndarray) -> Portrait:
-        crop, _ = aligned_face(rgb, points, 112)
+        crop, _, _ = aligned_face(rgb, points, 112)
         return Portrait(self._descriptor(crop))
 
     def _identity(self, live: np.ndarray, portrait: Portrait, pose: Pose) -> np.ndarray:
@@ -121,7 +149,8 @@ class Synthesizer:
         return _unit(portrait.identity - np.float32(weight) * camera)
 
     def _generate(
-        self, live: np.ndarray, aligned: np.ndarray, portrait: Portrait, pose: Pose
+        self, live: np.ndarray, aligned: np.ndarray, portrait: Portrait, pose: Pose,
+        support: np.ndarray | None = None,
     ) -> Prediction:
         adjusted = normalize_light(live)
         tensor = adjusted.transpose(2, 0, 1)[None].astype(np.float32) / 255
@@ -172,7 +201,7 @@ class Synthesizer:
             lighting = cv2.addWeighted(lighting, gain, offset, 1, 0, dtype=cv2.CV_8U)
             offset = cv2.resize(offset, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_CUBIC)
             rgb = cv2.addWeighted(rgb, gain, offset, 1, 0, dtype=cv2.CV_8U)
-        return Prediction(rgb, aligned, lighting, pose)
+        return Prediction(rgb, aligned, lighting, pose, support)
 
     def update(
         self, rgb: np.ndarray, points: np.ndarray, portrait: Portrait, pose: Pose
@@ -185,8 +214,8 @@ class Synthesizer:
                 return None
             finished, self._pending = self._pending, None
             prediction = finished.result()
-        crop, aligned = aligned_face(rgb, points, 128, pose)
-        self._pending = self._pool.submit(self._generate, crop, aligned, portrait, pose)
+        crop, aligned, support = aligned_face(rgb, points, 128, pose)
+        self._pending = self._pool.submit(self._generate, crop, aligned, portrait, pose, support)
         return prediction
 
     def reset(self) -> None:

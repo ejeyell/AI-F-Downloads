@@ -6,7 +6,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from appearance import ANCHORS, Parts, transfer
+from appearance import ANCHORS, Parts, _parts, transfer
 from config import MODEL_DIR
 from geometry import reflect, surface_map
 from tracking import Pose, follow_motion, head_pose, normalize_light
@@ -64,6 +64,19 @@ class TrackingTests(unittest.TestCase):
         self.assertIsNotNone(moved)
         np.testing.assert_allclose(moved[1, :2] - mesh[1, :2], [4, 2], atol=0.5)
         self.assertIsNone(follow_motion(old, np.zeros_like(old), mesh))
+
+    def test_skin_color_fades_inside_subject_and_camera_bounds(self):
+        rgb = np.full((256, 256, 3), 100, np.uint8)
+        anchors = face()[ANCHORS, :2]
+        logits = np.zeros((256, 256, 6), np.float32)
+        logits[:, :180, 3] = 10
+        parts = _parts(rgb, anchors, logits)
+        skin = parts.masks[:, :, 2]
+        self.assertFalse(skin[:, 180:].any())
+        self.assertFalse(skin[:, 0].any())
+        self.assertGreater(skin[128, 120], 0.99)
+        self.assertTrue((np.diff(skin[128, :5]) >= 0).all())
+        self.assertTrue((np.diff(skin[128, 174:181]) <= 0).all())
 
     @patch("appearance.COLOR_TRANSFER", 0.7)
     def test_only_person_mode_changes_clothing_and_both_protect_background(self):
