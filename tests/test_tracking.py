@@ -10,7 +10,10 @@ from appearance import ANCHORS, Parts, _parts, transfer
 from config import DETECTION_INTERVAL, MODEL_DIR
 from face_swap import EYES, FEATURES, INNER_LIPS, IRISES, FaceEngine
 from geometry import reflect, surface_map
-from tracking import Pose, follow_motion, head_pose, normalize_light, stabilize_mesh, tracking_box
+from tracking import (
+    FLOW_ANCHORS, Pose, _turn_from_flow, follow_motion, head_pose,
+    normalize_light, stabilize_mesh, tracking_box,
+)
 
 
 def face():
@@ -21,7 +24,64 @@ def face():
     return points * np.float32([11, -11, -11]) + np.float32([128, 128, 0])
 
 
+def turned(yaw):
+    origin = np.float32([128, 128, 0])
+    rotation = cv2.Rodrigues(np.deg2rad(np.float32([0, yaw, 0])))[0]
+    return (face() - origin) @ rotation.T + origin
+
+
 class TrackingTests(unittest.TestCase):
+    def test_profile_yaw_survives_flattened_depth_but_invalid_eye_span_does_not(self):
+        for angle in (-70, -62, 55, 68):
+            profile = turned(angle)
+            profile[:, 2] *= 0.48
+            pose = head_pose(profile)
+            self.assertIsNotNone(pose)
+            self.assertAlmostEqual(pose.yaw, -angle, delta=2)
+        collapsed = face()
+        collapsed[[33, 263], 0] = [103, 153]
+        self.assertIsNone(head_pose(collapsed))
+
+    def test_fast_turn_motion_bridge_moves_the_nose_and_cheeks_independently(self):
+        previous = np.zeros((256, 256), np.uint8)
+        current = previous.copy()
+        ok = np.ones((len(FLOW_ANCHORS), 1), np.uint8)
+        errors = np.zeros_like(ok, dtype=np.float32)
+        for yaw in [-70, -50, -30, 0, 30, 50, 70]:
+            with self.subTest(yaw=yaw):
+                start = turned(yaw)
+                end = turned(yaw + (-22 if yaw > 0 else 22))
+                delta = (end - start)[FLOW_ANCHORS, :2]
+
+                def measured(old, new, points, *args, **kwargs):
+                    # Simulate perfect forward and backward LK measurements.
+                    sign = 1 if np.shares_memory(old, previous) else -1
+                    return points + sign * delta, ok, errors
+
+                with patch("cv2.calcOpticalFlowPyrLK", side_effect=measured):
+                    result = follow_motion(previous, current, start)
+                self.assertIsNotNone(result)
+                np.testing.assert_allclose(result[:, :2], end[:, :2], atol=0.01)
+                self.assertLess(head_pose(result).distance(head_pose(end)), 0.1)
+
+    def test_turn_fit_rejects_unreliable_depth_or_nonrigid_stretch(self):
+        mesh = face()
+        flat = mesh.copy()
+        flat[:, 2] = 0
+        target = turned(25)[FLOW_ANCHORS, :2]
+        self.assertIsNone(_turn_from_flow(flat, FLOW_ANCHORS, target))
+        self.assertIsNone(_turn_from_flow(mesh, FLOW_ANCHORS, target * [1.9, 1]))
+        self.assertIsNone(_turn_from_flow(mesh, FLOW_ANCHORS[:5], target[:5]))
+
+    def test_reflected_retry_corrects_a_one_frame_profile_reversal(self):
+        initial = turned(48)
+        engine = Mock(_last_mesh=initial, _reflected=False, _tracked_frames=0)
+        engine._mesh.side_effect = [turned(-51), turned(59)]
+        result = FaceEngine._live_mesh(engine, np.zeros((320, 320, 3), np.uint8), turned(57))
+        self.assertTrue(engine._reflected)
+        self.assertEqual(engine._mesh.call_count, 2)
+        np.testing.assert_allclose(result, turned(59))
+
     def test_subpixel_tracking_box_moves_continuously(self):
         coords = face()[:, :2]
         a = tracking_box(coords)

@@ -6,6 +6,16 @@ import numpy as np
 from config import MODEL_DIR
 
 
+# Each contour starts at a corner. Upper and lower midpoints are one
+# quarter and three quarters of the way around it.
+EYES = [
+    [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7],
+    [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382],
+]
+INNER_LIPS = [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402,
+              317, 14, 87, 178, 88, 95]
+
+
 def _topology() -> tuple[np.ndarray, np.ndarray]:
     # The canonical mesh is symmetric. Use the actual vertex correspondence,
     # not a reversal of the landmark list, for a reflected camera view.
@@ -81,6 +91,16 @@ def surface_map(target: np.ndarray, source: np.ndarray, size: tuple[int, int],
     field = np.zeros((side, side, 3), np.float32)
     field[y[inside], x[inside], :2] = uv
     field[y[inside], x[inside], 2] = 1
+    # Neighboring output pixels can belong to opposite sides of the nose.
+    # A blur across that jump would sample the hidden cheek and draw a dark
+    # streak through the profile. Exclude both sides before interpolation.
+    breaks = np.zeros((side, side), bool)
+    for a, b in ((np.s_[1:, :], np.s_[:-1, :]), (np.s_[:, 1:], np.s_[:, :-1])):
+        step = field[a] - field[b]
+        jump = (step[:, :, 2] == 0) & (step[:, :, 0] ** 2 + step[:, :, 1] ** 2 > 16 * typical)
+        breaks[a] |= jump
+        breaks[b] |= jump
+    field[breaks] = 0
     # Normalize at holes and outer edges so missing samples never drag
     # texture toward (0, 0). Fade to the camera at occlusion boundaries.
     # Interpolate the weighted coordinates and their coverage together.

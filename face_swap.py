@@ -11,12 +11,14 @@ from appearance import Appearance
 from config import (
     DEFAULT_COVERAGE,
     DETECTION_INTERVAL,
+    EDGE_CONTRAST,
     EDGE_TONE_RADIUS,
     FACE_CONFIDENCE,
     FACE_EDGE_FEATHER,
     FACE_SHARPNESS,
     LIGHTING_RADIUS,
     LIVE_DETECTION_SIZE,
+    LIVE_SHADING,
     LIVE_TEXTURE,
     MAX_POSE_DIFFERENCE,
     MIN_REFERENCE_FACE_WIDTH,
@@ -28,11 +30,12 @@ from config import (
     RECOVERY_CONFIDENCE,
     REFERENCE_LIKENESS,
     REPROJECT_LIMIT,
+    SWAP_SIZE,
     TRACK_HOLD_SECONDS,
     VIEW_RETENTION_SECONDS,
 )
 from devices import CPU, Device
-from geometry import reflect, surface_map
+from geometry import EYES, INNER_LIPS, reflect, surface_map
 from inference import session
 from synthesis import Portrait, Prediction, Synthesizer
 from tracking import Pose, follow_motion, head_pose, normalize_light, stabilize_mesh, tracking_box
@@ -43,16 +46,8 @@ OUTLINE = [10, 109, 67, 127, 234, 172, 136, 150, 176, 152, 400, 379, 365, 397,
            454, 356, 297, 338]
 BROW_ARCS = [[70, 63, 105, 66, 107], [336, 296, 334, 293, 300]]
 BROWS = BROW_ARCS[0] + BROW_ARCS[1]
-# Each contour starts at a corner, with the upper and lower midpoints at
-# one-quarter and three-quarters of the way around it.
-EYES = [
-    [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7],
-    [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382],
-]
 IRISES = [[468, 469, 470, 471, 472], [473, 474, 475, 476, 477]]
 NOSE = [168, 6, 195, 4, 1, 2, 98, 97, 326, 327, 64, 294]
-INNER_LIPS = [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402,
-              317, 14, 87, 178, 88, 95]
 OUTER_LIPS = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405,
               314, 17, 84, 181, 91, 146]
 FEATURES = [*EYES, *IRISES, INNER_LIPS, OUTER_LIPS, NOSE]
@@ -92,8 +87,9 @@ class TrackedFrame:
 
 
 class FaceEngine:
-    def __init__(self, device: Device = CPU) -> None:
+    def __init__(self, device: Device = CPU, size: int = SWAP_SIZE) -> None:
         self.device = device
+        self.size = size
         cv2.setNumThreads(PROCESSING_THREADS)
         self.detector = cv2.FaceDetectorYN.create(
             str(MODEL_DIR / "yunet.onnx"), "", (LIVE_DETECTION_SIZE,) * 2, FACE_CONFIDENCE
@@ -161,11 +157,22 @@ class FaceEngine:
         previous = self._last_mesh if moved is None else moved
         self._coasting = False
         tracked = None
+        motion_pose = head_pose(moved) if moved is not None else None
         if previous is not None:
             box = tracking_box(previous[:, :2])
-            for flip in (self._reflected, not self._reflected):
+            for retry, flip in enumerate((self._reflected, not self._reflected)):
+                if retry:
+                    # A turn can take the nose beyond the old crop. Give
+                    # the reflected recovery pass more room on both sides.
+                    box[:2] -= 0.12 * box[2:4]
+                    box[2:4] *= 1.24
                 candidate = self._mesh(pixels, box, 1.0, adjust_light=True, reflected=flip)
-                if candidate is not None and head_pose(candidate) is not None:
+                pose = head_pose(candidate) if candidate is not None else None
+                if pose is None:
+                    continue
+                # A plausible-looking mesh can briefly flip the hidden cheek
+                # onto the visible one. Verify it against image motion first.
+                if motion_pose is None or pose.distance(motion_pose) < 38:
                     tracked = candidate
                     self._reflected = flip
                     break
@@ -206,7 +213,8 @@ class FaceEngine:
                 mesh = self._mesh(frame, face, 1.0 if local or mirrored else 0.0)
                 if mirrored and mesh is not None:
                     mesh = reflect(mesh, pixels.shape[1])
-                if mesh is not None and head_pose(mesh) is not None:
+                pose = head_pose(mesh) if mesh is not None else None
+                if pose is not None and (motion_pose is None or pose.distance(motion_pose) < 38):
                     self._reflected = mirrored
                     return mesh
             if tracked is not None:
@@ -242,7 +250,7 @@ class FaceEngine:
 
     def load_synthesizer(self) -> Synthesizer:
         if self.synthesizer is None:
-            self.synthesizer = Synthesizer(self.device)
+            self.synthesizer = Synthesizer(self.device, self.size)
         return self.synthesizer
 
     def reset(self) -> None:
@@ -337,7 +345,10 @@ class FaceEngine:
             if current.pose.distance(pose) < min(distance + 4, REPROJECT_LIMIT):
                 return current
         if best is not current:
-            self._transition = current
+            # Do not dissolve a previous profile across the opposite
+            # cheek. Only blend views that can still follow this pose.
+            self._transition = (current if current is not None and
+                                current.pose.distance(pose) < MAX_POSE_DIFFERENCE else None)
             self._updated = monotonic()
             self._prediction = best
         return best
@@ -389,7 +400,8 @@ class FaceEngine:
         if prediction is None:
             return image, "Matching angle…" if self._views else "Preparing face…"
         elapsed_ms = (monotonic() - self._updated) * 1000
-        if elapsed_ms >= PREDICTION_FADE_MS:
+        if elapsed_ms >= PREDICTION_FADE_MS or (self._transition is not None and
+                self._transition.pose.distance(pose) >= MAX_POSE_DIFFERENCE):
             self._transition = None
         mix = min(1.0, elapsed_ms / max(1, PREDICTION_FADE_MS))
         status = "Face swap active"
@@ -533,11 +545,18 @@ def _opening(contour: np.ndarray) -> float:
     return float(np.partition(gaps, 1)[1] / max(1, across @ across))
 
 
+def _face_width(points: np.ndarray) -> float:
+    # The cheek span can collapse in profile. Keep the blend, expression
+    # masks and skin filter on the same scale while the head turns.
+    return float(max(np.linalg.norm(points[234] - points[454]),
+                     0.63 * np.linalg.norm(points[10] - points[152])))
+
+
 def _face_masks(
     local: np.ndarray, source: np.ndarray, shape: tuple[int, int]
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return swap opacity and a separate mask for the portrait's interior."""
-    width = np.linalg.norm(local[234] - local[454])
+    width = _face_width(local)
     mask = np.zeros(shape, np.uint8)
     upper_edge = local[BROWS] + (local[10] - local[152]) * 0.14
     boundary = np.vstack((upper_edge, local[OUTLINE], local[[1, 98, 327]]))
@@ -556,7 +575,7 @@ def _face_masks(
     brows = np.zeros(shape, np.uint8)
     for arc in BROW_ARCS:
         curve = np.rint(local[arc] * 16).astype(np.int32)
-        cv2.polylines(brows, [curve], False, 92, max(2, round(width * 0.068)), shift=4)
+        cv2.polylines(brows, [curve], False, 42, max(2, round(width * 0.068)), shift=4)
     keep_live = cv2.GaussianBlur(brows, (0, 0), max(0.75, width * 0.018)).astype(np.float32) / 255
 
     # Keep the current pupils and mouth interior sharp between neural updates.
@@ -577,7 +596,7 @@ def _face_masks(
         else:
             iris = IRISES[index]
             gaze = np.linalg.norm(_gaze(local, contour, iris) - _gaze(source, contour, iris))
-            strength = min(1.0, max(0.52 + 8 * gaze, (0.24 - opening) * 10, change * 8))
+            strength = min(1.0, max(0.32 + 9 * gaze, (0.24 - opening) * 10, change * 8))
             padding = 0.014
         margin = max(1, round(width * min(0.08, 0.22 * change + padding)))
         # Subpixel coordinates avoid a one-pixel jump as the lips move slowly.
@@ -600,8 +619,7 @@ def _mean_offset(weighted: np.ndarray, weights: np.ndarray, radius: float,
         np.dstack((weighted, weights)), (0, 0), max(0.5, radius * weights.shape[1] / width),
         sigmaY=max(0.5, radius * weights.shape[0] / height), borderType=cv2.BORDER_CONSTANT,
     )
-    offset = field[:, :, :3] / np.maximum(field[:, :, 3:], 1e-5)
-    return cv2.resize(offset, size, interpolation=cv2.INTER_LINEAR)
+    return field[:, :, :-1] / np.maximum(field[:, :, -1:], 1e-5)
 
 
 def _lighting_change(
@@ -613,7 +631,17 @@ def _lighting_change(
     current = cv2.resize(live, (32, 32), interpolation=cv2.INTER_AREA)
     weights = cv2.resize(opacity, (32, 32), interpolation=cv2.INTER_AREA)
     delta = cv2.subtract(current, lighting, dtype=cv2.CV_32F)
-    broad = _mean_offset(delta * weights[:, :, None], weights, face_width * LIGHTING_RADIUS, size)
+    weighted = delta * weights[:, :, None]
+    broad = _mean_offset(weighted, weights, face_width * LIGHTING_RADIUS, size)
+    if LIVE_SHADING > 0:
+        # Exposure can change independently on each cheek. Follow those
+        # changes at a finer scale in luminance only. Work on the small
+        # grid and bound the difference to avoid copying moving features.
+        luma = cv2.cvtColor(weighted, cv2.COLOR_RGB2GRAY)
+        shade = _mean_offset(luma, weights, face_width * 0.08, size)[:, :, 0]
+        baseline = cv2.cvtColor(broad, cv2.COLOR_RGB2GRAY)
+        change = np.clip(shade - baseline, -18, 18) * min(LIVE_SHADING, 1.0)
+        broad += change[:, :, None]
 
     # Weight before shrinking. Otherwise a single pixel of background, hair
     # or crop padding can change the color of a whole block of cheek pixels.
@@ -621,12 +649,12 @@ def _lighting_change(
     masked = cv2.multiply(residual, cv2.merge((opacity, opacity, opacity)))
     weighted = cv2.resize(masked, (48, 48), interpolation=cv2.INTER_AREA)
     local = _mean_offset(weighted, weights, face_width * EDGE_TONE_RADIUS, size)
-    return cv2.blendLinear(broad, -local, interior, 1 - interior)
+    return cv2.blendLinear(cv2.resize(broad, size), cv2.resize(-local, size), interior, 1 - interior)
 
 
 def _fine_detail(live: np.ndarray, warped: np.ndarray, local: np.ndarray) -> np.ndarray:
     """Recover fine texture at display resolution without tinting the skin."""
-    width = np.linalg.norm(local[234] - local[454])
+    width = _face_width(local)
     radius = float(np.clip(width * 0.006, 0.8, 2.5))
     # Generate a single brightness correction. Bound contrast so strong
     # highlights and shadows do not acquire bright or dark outlines.
@@ -650,7 +678,8 @@ def _fine_detail(live: np.ndarray, warped: np.ndarray, local: np.ndarray) -> np.
     contrast = cv2.blur(np.abs(texture), (5, 5))
     support = np.clip(contrast / 5, 0, 1)
     support = np.maximum(support, (limits - 10) / 10)
-    sharpen = np.clip(edges, -14, 14) * support * FACE_SHARPNESS
+    # Avoid outlining high-contrast lashes and lip edges a second time.
+    sharpen = np.clip(edges, -9, 9) * support * FACE_SHARPNESS
     sharpen -= np.clip(edges, -18, 18) * (1 - support) * 0.5
     # Recover the slightly wider strands and creases lost in the small
     # model crop. Limit this band to skin, away from moving feature edges.
@@ -658,9 +687,21 @@ def _fine_detail(live: np.ndarray, warped: np.ndarray, local: np.ndarray) -> np.
     band = cv2.subtract(smooth, wider, dtype=cv2.CV_32F)
     texture += np.clip(band, -6, 6) * ((20 - limits) * 0.08)
     # Suppress double edges on misaligned contours.
-    texture *= 0.95 + 0.35 * support
+    texture *= np.clip(1 - np.abs(edges) * 0.035, 0.12, 1)
     texture[texture * edges < -8] *= 0.2
     return sharpen + np.clip(texture, -limits, limits) * LIVE_TEXTURE
+
+
+def _rim_weight(residual: np.ndarray, interior: np.ndarray) -> np.ndarray:
+    """Reject narrow dark or bright contours that survive local color matching."""
+    # A mean offset corrects a color cast but cannot remove an isolated
+    # strand of hair. Roll off excess contrast while retaining RGB ratios.
+    luma = cv2.cvtColor(residual, cv2.COLOR_RGB2GRAY)
+    square = interior * interior
+    fourth = square * square
+    limit = max(1, EDGE_CONTRAST) + 14 * square + 240 * fourth * fourth
+    ratio = luma / limit
+    return 1 - (1 - interior * fourth) * (1 - 1 / cv2.sqrt(1 + ratio * ratio))
 
 
 def _render_view(
@@ -674,7 +715,11 @@ def _render_view(
     # As the angle changes, switch from small expression corrections to a
     # projection of the visible surface. Blend the coordinates only where
     # both maps have valid samples.
-    amount = float(np.clip((distance - MAX_POSE_DIFFERENCE + 16) / 16, 0, 1))
+    # Even when the two views have similar angles, a full profile can
+    # contain overlapping landmarks around the far eye and nose.
+    amount = max((distance - MAX_POSE_DIFFERENCE + 16) / 16,
+                 (abs(pose.yaw) - 42) / 20)
+    amount = float(_smoothstep(amount))
     mapping = _sampling_map(local, prediction.points, size, prediction.size) if amount < 1 else None
     visibility = None
     if amount > 0 or mapping is None:
@@ -687,8 +732,11 @@ def _render_view(
             if mapping is None:
                 mapping = projection
             else:
-                mapping += (projection - mapping) * (amount * visibility[:, :, None])
-                visibility = 1 - amount * (1 - visibility)
+                # Do not stretch the last column of a visible triangle
+                # into a hole. Fade that area back to the current frame.
+                weight = np.minimum(1, visibility * 3) * amount
+                mapping += (projection - mapping) * weight[:, :, None]
+                visibility = 1 - min(1, 2 * amount) * (1 - visibility)
     if mapping is None:
         return None
     # Leave sampling headroom for the final warp. Only prefilter when the
@@ -712,11 +760,12 @@ def _render_view(
     opacity *= valid
     interior *= valid
     residual = cv2.subtract(warped, region, dtype=cv2.CV_32F)
-    face_width = float(np.linalg.norm(local[234] - local[454]))
+    face_width = _face_width(local)
     residual += _lighting_change(region, lighting, residual, opacity, interior, face_width)
     detail = _fine_detail(region, warped, local) * interior
     cv2.add(residual, cv2.merge((detail, detail, detail)), dst=residual)
-    opacity *= min(1, (REPROJECT_LIMIT - distance) / 10)
+    opacity *= _rim_weight(residual, interior)
+    opacity *= float(_smoothstep((REPROJECT_LIMIT - distance) / 25))
     return cv2.multiply(residual, cv2.merge((opacity, opacity, opacity)))
 
 

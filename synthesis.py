@@ -1,4 +1,4 @@
-"""Local ArcFace identity extraction and native 512 px SimSwap synthesis."""
+"""Local ArcFace identity extraction, HyperSwap and SimSwap synthesis."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -11,10 +11,12 @@ from appearance import Parts
 from config import (
     ENHANCEMENT_STRENGTH, ENHANCER_FILE, GPU_IDENTITY_REFINEMENT, IDENTITY_CONVERTER,
     LIVE_IDENTITY_SUPPRESSION,
-    PROCESSING_THREADS, REUSE_STABLE_TEXTURE, SKIN_TONE_MATCH, SWAP_MODEL, SWAP_SIZE,
+    PROCESSING_THREADS, REFERENCE_GUIDANCE, REUSE_STABLE_TEXTURE, SKIN_TONE_MATCH,
+    SWAP_MODELS, SWAP_SIZE,
     SYNTHESIS_THREADS,
 )
 from devices import CPU, Device, enhancement_available
+from geometry import EYES, INNER_LIPS, surface_map
 from inference import DeviceError, run, session
 from tracking import Pose, normalize_light
 
@@ -79,7 +81,13 @@ def _alignment(points: np.ndarray, size: int, pose: Pose | None) -> np.ndarray:
         points[[33, 133]].mean(axis=0), points[[362, 263]].mean(axis=0),
         points[1], points[61], points[291],
     ])
-    destination = TEMPLATE if size == 112 else SWAP_TEMPLATE * size
+    if size == 112:
+        destination = TEMPLATE
+    elif size == 512:
+        destination = SWAP_TEMPLATE * size
+    else:
+        # HyperSwap uses a padded ArcFace crop with half-pixel centers.
+        destination = (TEMPLATE + np.float32([8.5, 0.5])) * (size / 128) - 0.5
     # Least-squares similarity transform. A single scale preserves facial proportions.
     x, y = features.T
     equations = np.zeros((10, 4), np.float32)
@@ -132,6 +140,41 @@ def _match_chroma(generated: np.ndarray, live: np.ndarray) -> np.ndarray:
 class Portrait:
     identity: np.ndarray
     parts: Parts | None = None
+    guide: tuple[np.ndarray, np.ndarray] | None = None
+    sim_features: np.ndarray | None = None
+
+
+def _guide_input(live: np.ndarray, aligned: np.ndarray, portrait: Portrait, pose: Pose) -> np.ndarray:
+    """Condition SimSwap on the reference's local appearance in the live pose."""
+    angle = max(abs(pose.yaw), abs(pose.pitch))
+    strength = np.clip(REFERENCE_GUIDANCE, 0, 1) * np.clip((62 - angle) / 34, 0, 1)
+    if portrait.guide is None or strength <= 0:
+        return live
+    reference, points = portrait.guide
+    size = (live.shape[1], live.shape[0])
+    surface = surface_map(aligned, points, size, None)
+    if surface is None:
+        return live
+    # The canonical topology spans the eye and mouth openings. Cut them
+    # out explicitly, including when a blink collapses the lid contour.
+    mapping, visible = surface
+    for ids in (*EYES, INNER_LIPS):
+        contour = np.rint(aligned[ids]).astype(np.int32)
+        cv2.fillPoly(visible, [contour], 0)
+        cv2.polylines(visible, [contour], True, 0, 3)
+    sample = cv2.remap(reference, mapping, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    delta = cv2.subtract(sample, live, dtype=cv2.CV_32F)
+    # Remove low-frequency differences in illumination and complexion.
+    # The input carries local contrast (brows, nose, beard) into inference.
+    # No reference pixels are composited into the rendered camera frame.
+    weighted = cv2.multiply(delta, cv2.merge((visible, visible, visible)))
+    small = cv2.resize(cv2.merge((weighted, visible)), (64, 64), interpolation=cv2.INTER_AREA)
+    smoothed = cv2.GaussianBlur(small, (0, 0), 4)
+    bias = smoothed[:, :, :3] / np.maximum(smoothed[:, :, 3:], 0.04)
+    detail = np.clip(delta - cv2.resize(bias, size), -90, 90)
+    weight = cv2.GaussianBlur(visible, (0, 0), 4) * visible * float(strength)
+    detail = cv2.multiply(detail, cv2.merge((weight, weight, weight)))
+    return cv2.add(live, detail, dtype=cv2.CV_8U)
 
 
 @dataclass
@@ -169,15 +212,16 @@ class Prediction:
 
 
 class Synthesizer:
-    def __init__(self, device: Device = CPU) -> None:
+    def __init__(self, device: Device = CPU, size: int = SWAP_SIZE) -> None:
         self.device = device
+        self.size = size
         enhance = enhancement_available()
         if device.hybrid and not enhance:
             raise DeviceError("Hybrid processing requires the local enhancer")
         self.encoder = session("arcface_w600k_r50.onnx", PROCESSING_THREADS)
-        self.converter = session(IDENTITY_CONVERTER, PROCESSING_THREADS)
+        self.converter = session(IDENTITY_CONVERTER, PROCESSING_THREADS) if size == 512 else None
         generator_device = CPU if device.hybrid else device
-        self.generator = session(SWAP_MODEL, SYNTHESIS_THREADS, generator_device)
+        self.generator = session(SWAP_MODELS[size], SYNTHESIS_THREADS, generator_device)
         self.enhancer = None
         if enhance:
             try:
@@ -191,18 +235,32 @@ class Synthesizer:
         self._last_request = None
         self._initial: Future | None = Future()
 
-    def _descriptor(self, crop: np.ndarray) -> np.ndarray:
+    def _features(self, crop: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         tensor = crop.transpose(2, 0, 1)[None].astype(np.float32) / 127.5 - 1
         # CrossFace needs the original ArcFace feature magnitudes. Normalize
         # only after conversion into SimSwap's identity space.
         primary = self.encoder.run(None, {"input": tensor})[0]
         mirrored = self.encoder.run(None, {"input": tensor[:, :, :, ::-1].copy()})[0]
-        embedding = 0.75 * primary + 0.25 * mirrored
-        return _unit(self.converter.run(None, {"input": embedding})[0])
+        classic = _unit(0.75 * _unit(primary) + 0.25 * _unit(mirrored))
+        return classic, 0.75 * primary + 0.25 * mirrored
+
+    def _convert(self, features: np.ndarray) -> np.ndarray:
+        return _unit(self.converter.run(None, {"input": features})[0])
+
+    def _descriptor(self, crop: np.ndarray) -> np.ndarray:
+        classic, raw = self._features(crop)
+        return classic if self.converter is None else self._convert(raw)
 
     def encode(self, rgb: np.ndarray, points: np.ndarray) -> Portrait:
         crop, _, _ = aligned_face(rgb, points, 112)
-        return Portrait(self._descriptor(crop))
+        # Store both forms from the same encoder passes. Switching models
+        # preserves the reference without re-reading the user's photo.
+        classic, raw = self._features(crop)
+        portrait = Portrait(classic, sim_features=raw)
+        if REFERENCE_GUIDANCE > 0:
+            reference, aligned, _ = aligned_face(rgb, points, 512)
+            portrait.guide = reference, aligned
+        return portrait
 
     def _identity(self, live: np.ndarray, aligned: np.ndarray, portrait: Portrait,
                   pose: Pose) -> np.ndarray:
@@ -211,31 +269,50 @@ class Synthesizer:
         # leaving the stored reference and the live expression untouched.
         angle = max(abs(pose.yaw), abs(pose.pitch))
         weight = min(0.3, LIVE_IDENTITY_SUPPRESSION) * np.clip((40 - angle) / 20, 0, 1)
+        identity = portrait.identity
+        if self.converter is not None:
+            if portrait.sim_features is None:
+                raise ValueError("Missing SimSwap identity. Choose the reference again.")
+            identity = self._convert(portrait.sim_features)
         if weight <= 0:
-            return portrait.identity
-        encoder_crop, _, _ = aligned_face(live, aligned, 112)
+            return identity
+        if self.size == 256:
+            encoder_crop = cv2.resize(live[:224, 16:240], (112, 112), interpolation=cv2.INTER_AREA)
+        else:
+            encoder_crop, _, _ = aligned_face(live, aligned, 112)
         camera = self._descriptor(encoder_crop)
-        return _unit(portrait.identity - np.float32(weight) * camera)
+        return _unit(identity - np.float32(weight) * camera)
 
     def _generate(
         self, live: np.ndarray, aligned: np.ndarray, portrait: Portrait, pose: Pose,
         support: np.ndarray | None = None, initial: Future | None = None,
     ) -> Prediction:
         adjusted = normalize_light(live)
-        tensor = adjusted.transpose(2, 0, 1)[None].astype(np.float32) / 255
+        classic = self.size == 256
+        guided = adjusted if classic else _guide_input(adjusted, aligned, portrait, pose)
+        tensor = guided.transpose(2, 0, 1)[None].astype(np.float32)
+        tensor = tensor / 127.5 - 1 if classic else tensor / 255
         inputs = {"target": tensor, "source": self._identity(adjusted, aligned, portrait, pose)}
-        generated = run(self.generator, ["output"], inputs)[0]
+        mask = None
+        if classic:
+            generated, raw_mask = run(self.generator, ["output", "mask"], inputs)
+            if raw_mask.shape != (1, 1, 256, 256) or not np.isfinite(raw_mask).all():
+                raise ValueError("Invalid HyperSwap mask. Verify the local model files.")
+            mask = cv2.GaussianBlur(np.clip((raw_mask[0, 0] - 0.12) / 0.7, 0, 1), (0, 0), 2)
+        else:
+            generated = run(self.generator, ["output"], inputs)[0]
         if self.device.index is not None and not self.device.hybrid and GPU_IDENTITY_REFINEMENT > 0:
             # A second application reduces the live person's residual features.
             # Only the faster profile pays for a second pass on every refresh.
-            inputs["target"] = np.clip(generated, 0, 1)
+            inputs["target"] = np.clip(generated, -1 if classic else 0, 1)
             refined = run(self.generator, ["output"], inputs)[0]
             generated += min(1.0, GPU_IDENTITY_REFINEMENT) * (refined - generated)
-        if generated.shape != (1, 3, SWAP_SIZE, SWAP_SIZE) or not np.isfinite(generated).all():
-            raise ValueError("Invalid SimSwap output. Verify the local model files.")
-        base = np.clip(generated, 0, 1)
+        if generated.shape != (1, 3, self.size, self.size) or not np.isfinite(generated).all():
+            raise ValueError("Invalid face model output. Verify the local model files.")
+        base = np.clip((generated + 1) * 0.5 if classic else generated, 0, 1)
         rgb = np.rint(base[0].transpose(1, 2, 0) * 255).astype(np.uint8)
-        rgb = _match_chroma(rgb, adjusted)
+        if not classic:
+            rgb = _match_chroma(rgb, adjusted)
         lighting = cv2.addWeighted(adjusted, 1 - SKIN_TONE_MATCH, rgb, SKIN_TONE_MATCH, 0)
         if adjusted is not live:
             # Restore camera exposure before either version reaches the preview.
@@ -251,13 +328,13 @@ class Synthesizer:
             # Publish the first native swap as soon as it's ready. The
             # refined texture will blend in through the usual transition.
             if initial is not None:
-                initial.set_result(Prediction(rgb, aligned, lighting, pose, support))
+                initial.set_result(Prediction(rgb, aligned, lighting, pose, support, mask))
             try:
-                # Keep the full 512 px result as the base layer. Only the
-                # auxiliary 4x detail pass uses a smaller copy, avoiding a
-                # 2048 px allocation for every background update.
-                detail_input = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_AREA)
-                base = detail_input.transpose(2, 0, 1)[None].astype(np.float32) / 255
+                # The 4x enhancer takes 256 px. Reuse HyperSwap's native
+                # output, or refine a copy of SimSwap's full-size base.
+                if not classic or adjusted is not live:
+                    detail_input = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_AREA)
+                    base = detail_input.transpose(2, 0, 1)[None].astype(np.float32) / 255
                 enhanced = run(self.enhancer, None, {"input": base})[0]
                 if self.device.index is not None:
                     # Undo the flip before averaging to suppress directional
@@ -278,7 +355,7 @@ class Synthesizer:
             except Exception:
                 logging.exception("Face enhancement failed, using native resolution")
                 self.enhancer = None
-        return Prediction(rgb, aligned, lighting, pose, support)
+        return Prediction(rgb, aligned, lighting, pose, support, mask)
 
     def update(
         self, rgb: np.ndarray, points: np.ndarray, portrait: Portrait, pose: Pose
@@ -301,29 +378,29 @@ class Synthesizer:
                 # next image has exactly the same expression and lighting.
                 self._last_request = None
                 raise
-        transform = _alignment(points, SWAP_SIZE, pose)
+        transform = _alignment(points, self.size, pose)
         aligned = cv2.transform(points[None], transform)[0]
-        support = _camera_support(rgb.shape[:2], transform, SWAP_SIZE)
+        support = _camera_support(rgb.shape[:2], transform, self.size)
         if REUSE_STABLE_TEXTURE:
             # Compare to the last submitted image, not the preceding frame.
             # Small movements therefore accumulate and eventually refresh.
             # The live 478-point warp and full-resolution detail still run.
-            # A tiny motion probe avoids resampling a full 512 px texture
-            # on every tracked frame. Only full-size crops enter SimSwap.
-            probe = transform * (64 / SWAP_SIZE)
-            probe[:, 2] += (64 / SWAP_SIZE - 1) * 0.5
+            # A tiny motion probe avoids resampling a full texture
+            # on every tracked frame. Only full-size crops enter the generator.
+            probe = transform * (64 / self.size)
+            probe[:, 2] += (64 / self.size - 1) * 0.5
             sample = cv2.warpAffine(rgb, probe, (64, 64), borderMode=cv2.BORDER_REPLICATE)
             sample = cv2.resize(sample, (32, 32), interpolation=cv2.INTER_AREA)
             features = aligned[[33, 133, 159, 145, 362, 263, 386, 374, 1, 61, 291, 13, 14, 0, 17]]
             if self._last_request is not None and support is None:
                 last_portrait, last_pose, last_sample, last_features = self._last_request
                 if (portrait is last_portrait and pose.distance(last_pose) < 3
-                        and np.max(np.abs(features - last_features)) < 0.007 * SWAP_SIZE
+                        and np.max(np.abs(features - last_features)) < 0.007 * self.size
                         and cv2.norm(sample, last_sample, cv2.NORM_L1) < 3 * sample.size):
                     return prediction
             # Never substitute a cropped view for a newly visible face.
             self._last_request = (portrait, pose, sample, features) if support is None else None
-        crop = _sample_crop(rgb, transform, SWAP_SIZE)
+        crop = _sample_crop(rgb, transform, self.size)
         self._pending = self._pool.submit(self._generate, crop, aligned, portrait, pose, support,
                                           self._initial)
         return prediction

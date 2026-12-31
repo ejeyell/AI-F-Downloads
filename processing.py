@@ -6,6 +6,7 @@ import logging
 from PySide6.QtCore import QObject, Signal, Slot
 from PySide6.QtGui import QImage
 
+from config import SWAP_SIZE
 from devices import CPU, Device
 from face_swap import FaceEngine, TrackedFrame
 from inference import DeviceError
@@ -21,6 +22,7 @@ class FaceWorker(QObject):
     def __init__(self) -> None:
         super().__init__()
         self.engine: FaceEngine | None = None
+        self.size = SWAP_SIZE
         self._renderer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Blend")
         self._rendering: Future | None = None
 
@@ -44,26 +46,27 @@ class FaceWorker(QObject):
         self._release_engine()
         self.device_changed.emit(CPU, "GPU unavailable. Switched to CPU.")
 
-    @Slot(object)
-    def select_device(self, device: Device) -> None:
+    @Slot(object, int)
+    def select_device(self, device: Device, size: int = SWAP_SIZE) -> None:
         # Drain the old session on the worker thread before allocating the
         # new one. Portrait descriptors are identical across processors.
         self._release_engine()
+        self.size = size
         try:
-            self.engine = FaceEngine(device)
+            self.engine = FaceEngine(device, size)
             self.engine.load_synthesizer()
         except DeviceError:
             self._fallback()
         except Exception:
             logging.exception("Could not initialize the local models")
-            self.close()
+            self._release_engine()
             self.device_changed.emit(CPU, "Check the files in the models folder.")
         else:
             self.device_changed.emit(device, "")
 
     def _engine(self) -> FaceEngine:
         if self.engine is None:
-            self.engine = FaceEngine(CPU)
+            self.engine = FaceEngine(CPU, self.size)
         return self.engine
 
     @Slot(QImage)

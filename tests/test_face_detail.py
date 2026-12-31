@@ -7,9 +7,10 @@ import numpy as np
 
 from face_swap import (
     BROWS, EYES, INNER_LIPS, IRISES, NOSE, OUTER_LIPS, OUTLINE, FaceEngine,
-    _face_masks, _fine_detail, _gaze, _opening, _sampling_map, blend_face, expression_points,
+    _face_masks, _fine_detail, _gaze, _lighting_change, _opening, _rim_weight, _sampling_map,
+    blend_face, expression_points,
 )
-from synthesis import Prediction, _match_chroma, _sample_crop, aligned_face
+from synthesis import Portrait, Prediction, _guide_input, _match_chroma, _sample_crop, aligned_face
 from tracking import Pose
 
 
@@ -37,6 +38,60 @@ def landmarks() -> np.ndarray:
 
 
 class FaceDetailTests(unittest.TestCase):
+    def test_side_lighting_keeps_cheek_depth_without_tinting_the_skin(self):
+        lighting = np.full((32, 32, 3), 128, np.uint8)
+        live = np.full((192, 192, 3), 128, np.uint8)
+        live[:, 48:84] += 32
+        live[:, 108:144] -= 32
+        interior = np.ones((192, 192), np.float32)
+        args = live, lighting, np.zeros_like(live, dtype=np.float32), interior, interior, 192
+        with patch("face_swap.LIVE_SHADING", 0):
+            broad = _lighting_change(*args)
+        with patch("face_swap.LIVE_SHADING", 0.6):
+            shaded = _lighting_change(*args)
+        self.assertGreater(shaded[96, 65, 0], broad[96, 65, 0] + 5)
+        self.assertLess(shaded[96, 125, 0], broad[96, 125, 0] - 5)
+        np.testing.assert_allclose(shaded[:, :, 0], shaded[:, :, 2], atol=0.01)
+        live.fill(128)
+        np.testing.assert_allclose(_lighting_change(*args), 0, atol=0.01)
+
+    def test_dark_and_light_stripes_fade_at_the_edge_without_losing_center_contrast(self):
+        residual = np.zeros((80, 80, 3), np.float32)
+        residual[30:32] = -130
+        residual[50:52] = 100
+        interior = np.tile(np.linspace(0, 1, 80, dtype=np.float32), (80, 1))
+        result = residual * _rim_weight(residual, interior)[:, :, None]
+        self.assertLessEqual(np.abs(result[:, 0]).max(), 5)
+        np.testing.assert_allclose(result[:, -1], residual[:, -1], atol=0.01)
+        self.assertTrue(np.all(np.diff(np.abs(result[30, :, 0])) >= -0.001))
+
+    @patch("synthesis.REFERENCE_GUIDANCE", 0.82)
+    @patch("synthesis.surface_map")
+    def test_portrait_guidance_keeps_live_eye_and_mouth_openings(self, project):
+        live = np.full((200, 200, 3), 145, np.uint8)
+        reference = live.copy()
+        reference[53:58, 41:84] = 40
+        reference[70:80, 43:85] = 10
+        reference[128:140, 74:126] = 230
+        xy = landmarks()
+        coords = np.indices((200, 200), dtype=np.float32)[::-1].transpose(1, 2, 0)
+        project.return_value = coords.copy(), np.ones((200, 200), np.float32)
+        portrait = Portrait(np.ones(512), guide=(reference, xy))
+        adjusted = _guide_input(live, xy, portrait, Pose(0, 0))
+        self.assertLess(adjusted[55, 60, 0], 110)
+        np.testing.assert_array_equal(adjusted[76, 66], live[76, 66])
+        np.testing.assert_array_equal(adjusted[136, 100], live[136, 100])
+        self.assertIs(_guide_input(live, xy, portrait, Pose(72, 0)), live)
+        self.assertTrue((live == 145).all())
+
+    def test_turn_to_opposite_side_skips_the_stale_view_transition(self):
+        rgb = np.zeros((128, 128, 3), np.uint8)
+        left = Prediction(rgb, landmarks(), rgb, Pose(-52, 0))
+        right = Prediction(rgb, landmarks(), rgb, Pose(47, 0))
+        engine = Mock(_views=[left, right], _prediction=left, _opposite=None)
+        self.assertIs(FaceEngine._select_view(engine, Pose(41, 0)), right)
+        self.assertIsNone(engine._transition)
+
     def test_native_512_warp_samples_both_halves_and_respects_visibility(self):
         live = np.full((200, 200, 3), 120, np.uint8)
         points = landmarks()

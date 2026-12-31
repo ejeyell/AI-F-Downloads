@@ -3,7 +3,7 @@
 from pathlib import Path
 
 APP_NAME = "AI Face Camera"
-APP_VERSION = "0.1.10"
+APP_VERSION = "0.1.12"
 
 # Window dimensions in Qt's device-independent pixels.
 WINDOW_SIZE = (1120, 740)
@@ -30,11 +30,24 @@ MIN_REFERENCE_FACE_WIDTH = 80
 
 # Local ONNX models. Neither the camera nor the photo requires a network connection.
 MODEL_DIR = Path(__file__).resolve().parent / "models"
-# SimSwap uses a matched identity converter and a native 512 px input
-# and output. Camera resolution and display scaling are independent.
-SWAP_MODEL = "simswap_unofficial_512.onnx"
+# Select 256 for the v0.1.9 HyperSwap look, or 512 for native SimSwap.
+# The UI can switch between installed models independently of camera size.
+DEFAULT_SWAP_SIZE = 256
+SWAP_MODELS = {256: "hyperswap_1a_256.onnx", 512: "simswap_unofficial_512.onnx"}
 IDENTITY_CONVERTER = "crossface_simswap.onnx"
-SWAP_SIZE = 512
+
+
+def model_installed(size: int) -> bool:
+    return (MODEL_DIR / SWAP_MODELS[size]).is_file() and (
+        size != 512 or (MODEL_DIR / IDENTITY_CONVERTER).is_file()
+    )
+
+
+# Older installations may have just one of the two model sets.
+SWAP_SIZE = DEFAULT_SWAP_SIZE if model_installed(DEFAULT_SWAP_SIZE) else next(
+    (size for size in SWAP_MODELS if model_installed(size)), DEFAULT_SWAP_SIZE
+)
+
 # Detection uses a square input. Use multiples of 32. Smaller inputs reduce CPU load.
 LIVE_DETECTION_SIZE = 320
 PHOTO_DETECTION_SIZE = 640
@@ -52,6 +65,10 @@ GPU_IDENTITY_REFINEMENT = 0.50
 # Keep the generated portrait's proportions while following live expressions.
 # 0 attaches every feature to the webcam shape, 1 favors the reference.
 REFERENCE_LIKENESS = 0.85
+# Guide SimSwap with the portrait's local contrast at matching
+# landmarks. 0 uses only the identity vector, 1 gives maximum guidance.
+# Guidance fades as the hidden side of the face turns out of view.
+REFERENCE_GUIDANCE = 0.82
 # Suppress traces of the live face that remain after synthesis (0 to 0.3).
 # This applies to near-frontal views and fades as the head turns.
 LIVE_IDENTITY_SUPPRESSION = 0.22
@@ -84,7 +101,7 @@ TRACKING_RESPONSE = 0.18  # 0.05 to 1.0
 # Relative movement that makes an eye or lip contour update immediately.
 # Lower values follow subtle expressions faster but can reveal webcam noise.
 EXPRESSION_MOTION = 0.008  # fraction of face height
-# Retain the native 512 px face and refine its detail at 1024 px when available.
+# Retain the native face and refine its detail at 1024 px when available.
 ENHANCE_FACE = True
 ENHANCER_FILE = MODEL_DIR / "realesr-general-x4v3.onnx"
 # Blend fine detail with the native model to avoid drawing artificial hair.
@@ -94,18 +111,25 @@ ENHANCEMENT_STRENGTH = 0.55  # 0 to 1
 REUSE_STABLE_TEXTURE = True
 # Detail controls for the AI preview only (0 to 1). Lower these if your
 # camera has noticeable low-light noise or its own sharpening filter.
-FACE_SHARPNESS = 0.35  # Local contrast on generated features.
-LIVE_TEXTURE = 0.85  # Fine luminance detail from the current camera frame.
+FACE_SHARPNESS = 0.30  # Local contrast on generated features.
+LIVE_TEXTURE = 0.80  # Fine luminance detail from the current camera frame.
 
 # Width of the gradual transition at the face boundary, relative to face width.
 # Use 0.12 to 0.25 for a narrower or wider transition.
-FACE_EDGE_FEATHER = 0.16
+FACE_EDGE_FEATHER = 0.135
+# Limit how much a mismatched shadow or hair can change the outer rim,
+# measured in brightness levels out of 255. Increase for stronger jaw detail.
+EDGE_CONTRAST = 5.0
 # Radius for matching the nearby camera color along the face outline.
 # Smaller values follow local shadows more closely, larger ones smooth noise.
 EDGE_TONE_RADIUS = 0.045  # fraction of the face width
 # Lighting correction radius relative to face width. Smaller values follow more
 # of the webcam's local shadows, larger values retain more portrait shading.
 LIGHTING_RADIUS = 0.19
+# Follow moving highlights and shadows across the cheeks and nose between
+# model updates. 0 keeps only broad exposure correction, 1 follows more
+# of the camera's local shading. This does not sharpen the face outline.
+LIVE_SHADING = 0.60
 # Match the webcam's complexion in the generated face, from 0 to 1.
 # Exposure changes during movement are corrected separately.
-SKIN_TONE_MATCH = 0.54
+SKIN_TONE_MATCH = 0.36

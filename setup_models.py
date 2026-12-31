@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.request import urlopen
 
-from config import ENHANCE_FACE, IDENTITY_CONVERTER, MODEL_DIR, SWAP_MODEL
+from config import ENHANCE_FACE, IDENTITY_CONVERTER, MODEL_DIR, SWAP_MODELS
 
 
 FACEFUSION = "https://huggingface.co/facefusion/models-3.0.0/resolve/728b9659bd9691bf32cbf7f61af478d94b7ba81e"
@@ -30,8 +30,13 @@ MODELS = {
         f"{FACEFUSION}/arcface_w600k_r50.onnx",
         "f1f79dc3b0b79a69f94799af1fffebff09fbd78fd96a275fd8f0cbbea23270d1",
     ),
-    SWAP_MODEL: (
-        f"{FACEFUSION}/{SWAP_MODEL}",
+    SWAP_MODELS[256]: (
+        "https://huggingface.co/facefusion/models-3.3.0/resolve/"
+        f"6271ab1c4619ceb2e534d65e0ec973f22a9aec38/{SWAP_MODELS[256]}",
+        "c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add",
+    ),
+    SWAP_MODELS[512]: (
+        f"{FACEFUSION}/{SWAP_MODELS[512]}",
         "fe805d1ce7d9e66322e2a8811f593a821e7d92f9ff861dd233794bdb2bb7a586",
     ),
     IDENTITY_CONVERTER: (

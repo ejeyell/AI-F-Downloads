@@ -42,12 +42,15 @@ class ProcessingModeTests(TestCase):
     @patch("synthesis.LIVE_IDENTITY_SUPPRESSION", 0.2)
     def test_camera_identity_adjustment_respects_turns_and_original_photo(self):
         synth = Synthesizer.__new__(Synthesizer)
+        synth.size = 512
+        synth.converter = Mock()
+        synth.converter.run.return_value = [np.float32([[1, 0]])]
         synth._descriptor = Mock(return_value=np.float32([[0, 1]]))
         live = np.zeros((512, 512, 3), np.uint8)
         points = np.zeros((478, 2), np.float32)
         points[[33, 133, 362, 263, 1, 61, 291]] = [[130, 210], [210, 210],
             [290, 210], [370, 210], [250, 290], [180, 380], [320, 380]]
-        reference = Portrait(np.float32([[1, 0]]))
+        reference = Portrait(np.float32([[1, 0]]), sim_features=np.float32([[4, 0]]))
         front = synth._identity(live, points, reference, Pose(0, 0))
         self.assertEqual(synth._descriptor.call_args.args[0].shape, (112, 112, 3))
         self.assertAlmostEqual(np.linalg.norm(front), 1, places=5)
@@ -79,11 +82,14 @@ class ProcessingModeTests(TestCase):
             with self.subTest(device=device):
                 synth = Synthesizer.__new__(Synthesizer)
                 synth.device = device
+                synth.size = 512
+                synth.converter = Mock()
+                synth.converter.run.return_value = [np.ones((1, 512), np.float32)]
                 synth.generator = Mock()
                 synth.enhancer = Mock()
                 synth.generator.run.side_effect = generate
                 synth.enhancer.run.side_effect = enhance
-                portrait = Portrait(np.ones((1, 512), np.float32))
+                portrait = Portrait(np.ones((1, 512), np.float32), sim_features=np.ones((1, 512), np.float32))
                 initial = Future()
                 result = synth._generate(live, np.zeros((478, 2)), portrait, Pose(0, 0),
                                          initial=initial)
@@ -108,6 +114,7 @@ class ProcessingModeTests(TestCase):
     @patch("synthesis._alignment")
     def test_only_equivalent_full_views_reuse_a_completed_texture(self, align):
         synth = Synthesizer.__new__(Synthesizer)
+        synth.size = 512
         synth._pool = Mock()
         synth._pending = synth._last_request = None
         synth._initial = Future()
@@ -144,6 +151,52 @@ class ProcessingModeTests(TestCase):
         synth.reset()
         update()
         self.assertEqual(synth._pool.submit.call_count, 5)
+
+    @patch("synthesis.LIVE_IDENTITY_SUPPRESSION", 0)
+    def test_classic_uses_signed_pixels_and_preserves_mask_in_both_previews(self):
+        synth = Synthesizer.__new__(Synthesizer)
+        synth.size, synth.device, synth.converter = 256, CPU, None
+        synth.generator, synth.enhancer = Mock(), Mock()
+        live = np.empty((256, 256, 3), np.uint8)
+        live[:] = np.arange(256, dtype=np.uint8)[None, :, None]
+        mask = np.zeros((1, 1, 256, 256), np.float32)
+        mask[:, :, 20:-20, 20:-20] = 1
+        synth.generator.run.side_effect = lambda _, inputs: [inputs["target"], mask]
+        synth.enhancer.run.side_effect = lambda _, inputs: [
+            inputs["input"].repeat(4, axis=2).repeat(4, axis=3)
+        ]
+        initial = Future()
+        portrait = Portrait(np.float32([[1, 0]]))
+        final = synth._generate(live, np.zeros((478, 2)), portrait, Pose(0, 0), initial=initial)
+        outputs, inputs = synth.generator.run.call_args.args
+        self.assertEqual(outputs, ["output", "mask"])
+        self.assertEqual((inputs["target"].min(), inputs["target"].max()), (-1, 1))
+        np.testing.assert_array_equal(initial.result(timeout=1).pixels, live)
+        self.assertEqual(final.pixels.shape, (1024, 1024, 3))
+        self.assertEqual(final.size, 256)
+        self.assertIs(initial.result().mask, final.mask)
+        self.assertLess(final.mask[0, 128], 0.01)
+        self.assertGreater(final.mask[128, 128], 0.99)
+
+    @patch("synthesis.LIVE_IDENTITY_SUPPRESSION", 0)
+    @patch("synthesis.aligned_face")
+    def test_switching_reuses_one_portrait_with_model_specific_identity(self, align):
+        synth = Synthesizer.__new__(Synthesizer)
+        synth.encoder = Mock()
+        synth.encoder.run.side_effect = [[np.float32([[4, 0]])], [np.float32([[0, 8]])]]
+        frame = np.zeros((112, 112, 3), np.uint8)
+        points = np.zeros((478, 2))
+        align.return_value = frame, points, None
+        portrait = synth.encode(frame, points)
+        synth.converter = None
+        classic = synth._identity(frame, points, portrait, Pose(0, 0))
+        np.testing.assert_allclose(classic, np.array([[3, 1]]) / np.sqrt(10))
+        synth.converter = Mock()
+        synth.converter.run.return_value = [np.float32([[0, 1]])]
+        result = synth._identity(frame, points, portrait, Pose(0, 0))
+        np.testing.assert_array_equal(synth.converter.run.call_args.args[1]["input"], [[3, 2]])
+        np.testing.assert_array_equal(result, [[0, 1]])
+        self.assertEqual(synth.encoder.run.call_count, 2)
 
     def test_first_native_preview_is_consumed_once_and_cannot_cross_a_reset(self):
         synth = Synthesizer.__new__(Synthesizer)

@@ -22,7 +22,7 @@ from appearance import MODEL as SEGMENTER
 from camera import CameraCapture
 from config import (
     APP_NAME, APP_VERSION, DEFAULT_COVERAGE, DEFAULT_RESOLUTION, MINIMUM_WINDOW_SIZE,
-    RESOLUTIONS, WINDOW_SIZE,
+    RESOLUTIONS, SWAP_SIZE, WINDOW_SIZE, model_installed,
 )
 from devices import Device, devices, enhancement_available
 from inference import GPU_AVAILABLE
@@ -45,7 +45,7 @@ class SelectionBox(QComboBox):
 class MainWindow(QMainWindow):
     process_requested = Signal(int, QImage, object, str)
     reset_requested = Signal()
-    device_requested = Signal(object)
+    device_requested = Signal(object, int)
 
     def __init__(self) -> None:
         super().__init__()
@@ -85,12 +85,25 @@ class MainWindow(QMainWindow):
         self._processor_label.setBuddy(self._processor)
         self._camera_select = SelectionBox()
         self._camera_select.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self._camera_select.setMinimumWidth(140)
+        self._camera_select.setMinimumWidth(86)
         self._resolution_select = SelectionBox()
-        self._resolution_select.setMinimumWidth(135)
+        self._resolution_select.setMinimumWidth(116)
         for width, height in RESOLUTIONS:
             self._resolution_select.addItem(f"{width} × {height}", QSize(width, height))
         self._resolution_select.setCurrentIndex(RESOLUTIONS.index(DEFAULT_RESOLUTION))
+        self._model = SelectionBox()
+        for size, label, hint in (
+            (256, "Classic · 256", "HyperSwap from v0.1.9 with a native 256 × 256 face."),
+            (512, "SimSwap · 512", "Native 512 × 512 face with portrait guidance."),
+        ):
+            self._model.addItem(label, size)
+            index = self._model.count() - 1
+            if not model_installed(size):
+                self._model.model().item(index).setEnabled(False)
+                hint = "Run setup_models.py to install this model."
+            self._model.setItemData(index, hint, Qt.ItemDataRole.ToolTipRole)
+        self._model.setCurrentIndex(self._model.findData(SWAP_SIZE))
+        self._model.currentIndexChanged.connect(self._select_processor)
 
         self._refresh_button = QPushButton("Refresh")
         self._refresh_button.setAccessibleName("Refresh camera list")
@@ -171,9 +184,8 @@ class MainWindow(QMainWindow):
         toolbar.setSpacing(9)
         toolbar.addLayout(self._control_field("Camera", self._camera_select), 1)
         toolbar.addWidget(self._refresh_button, alignment=Qt.AlignmentFlag.AlignBottom)
-        toolbar.addSpacing(5)
         toolbar.addLayout(self._control_field("Resolution", self._resolution_select))
-        toolbar.addSpacing(5)
+        toolbar.addLayout(self._control_field("Face model", self._model))
         toolbar.addWidget(self._start_button, alignment=Qt.AlignmentFlag.AlignBottom)
         toolbar.addWidget(self._stop_button, alignment=Qt.AlignmentFlag.AlignBottom)
         layout.addWidget(controls)
@@ -212,7 +224,7 @@ class MainWindow(QMainWindow):
                     selected_index = self._camera_select.findData(default_id)
                 self._camera_select.setCurrentIndex(max(0, selected_index))
             else:
-                self._camera_select.addItem("No cameras found")
+                self._camera_select.addItem("None")
 
         self._devices = devices
         if self._active_device_id is not None:
@@ -235,15 +247,16 @@ class MainWindow(QMainWindow):
         self._original.show_message("Starting camera…", "Waiting for the first frame.")
         self._capture.start(device, (resolution.width(), resolution.height()))
 
-    @Slot(int)
-    def _select_processor(self, index: int) -> None:
+    @Slot()
+    def _select_processor(self) -> None:
         self._switching = True
         self._processor.setEnabled(False)
+        self._model.setEnabled(False)
         self._processor_label.setText("Loading…")
         self._generation += 1
         self._latest_image = None
-        self._ai.set_badge("Loading processor…")
-        self.device_requested.emit(self._processors[index])
+        self._ai.set_badge("Loading model…")
+        self.device_requested.emit(self._processors[self._processor.currentIndex()], self._model.currentData())
 
     @Slot(object, str)
     def _processor_ready(self, device: Device, error: str) -> None:
@@ -251,6 +264,7 @@ class MainWindow(QMainWindow):
         with QSignalBlocker(self._processor):
             self._processor.setCurrentIndex(self._processors.index(device))
         self._processor.setEnabled(True)
+        self._model.setEnabled(True)
         self._processor_label.setText("CPU fallback" if error else "AI processor")
         self._processor_label.setToolTip(error or device.description)
         self._processor.setToolTip(error or device.description)
@@ -327,7 +341,7 @@ class MainWindow(QMainWindow):
         self._latest_image = None
         self.reset_requested.emit()
         if self._switching:
-            self._ai.set_badge("Loading processor…")
+            self._ai.set_badge("Loading model…")
         elif self.reference_panel.portrait is None:
             self._ai.set_badge("Choose a photo")
             self._ai.show_message("Add a reference face", "Choose a portrait below to enable face swap.")
