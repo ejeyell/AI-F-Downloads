@@ -116,7 +116,7 @@ class MainWindow(QMainWindow):
         else:
             self._coverage.setEnabled(False)
             self._coverage.setToolTip("Run setup_models.py to enable Head and Person.")
-        self.reference_panel = ReferencePanel(self._control_field("Coverage", self._coverage))
+        self.reference_panel = ReferencePanel(self._coverage)
         self.reference_panel.show_guidance(self._coverage.currentText())
         self._coverage.currentTextChanged.connect(self.reference_panel.show_guidance)
         self._generation = 0

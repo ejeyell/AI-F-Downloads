@@ -1,7 +1,7 @@
 <h1>NOTE: Not perfect due to lack of GPU power</h1>
 
 <hr>
-# AI Face Camera 0.1.9
+# AI Face Camera 0.1.10
 
 note: This application is fully built by AI
 
@@ -9,13 +9,14 @@ note: This application is fully built by AI
 
 | Version | Highlights | Download |
 | --- | --- | --- |
+| 0.1.10 | Native 512 x 512 SimSwap, improved skin tone matching, more responsive eyes and lips, and Face coverage by default. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.10/AI-Face-Camera-0.1.10-Windows-x64.zip) |
 | 0.1.9 | Native 256 x 256 HyperSwap, faster previews and a separate AI FPS counter. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.9/AI-Face-Camera-0.1.9-Windows-x64.zip) |
 | 0.1.8 | Steadier face tracking during motion, cleaner fine detail, and fewer jumps when another face appears. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.8/AI-Face-Camera-0.1.8-Windows-x64.zip) |
 | 0.1.7 | Matches skin color at face edges and prevents stretched pixels when a face moves out of frame and back. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.7/AI-Face-Camera-0.1.7-Windows-x64.zip) |
 | 0.1.6 | Better face blending, GPU selection, profile and tilt tracking, lighting correction, and Head and Person coverage. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.6/AI-Face-Camera-0.1.6-Windows-x64.zip) |
 | 0.1.5 | Sharper previews and improved live eye, lip and nose tracking. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.5/AI-Face-Camera-0.1.5-Windows-x64.zip) |
 
-On Windows 10 or 11 x64, extract the entire ZIP to a writable folder and double-click **Run AI Face Camera.cmd**. Keep each version in its own folder. First run needs internet and sets up a folder-local Python 3.11 environment, libraries, and about 604 MB of model weights for 0.1.9. It uses an installed 64-bit Python 3.11 when available. If Windows blocks the automatically downloaded runtime, install [Python 3.11 for Windows](https://www.python.org/downloads/windows/) with the Python launcher enabled and retry. Later launches work offline. See the model terms below before use.
+On Windows 10 or 11 x64, extract the entire ZIP to a writable folder and double-click **Run AI Face Camera.cmd**. Keep each version in its own folder. First run needs internet and sets up a folder-local Python 3.11 environment, libraries, and about 462 MB of model weights for 0.1.10. It uses an installed 64-bit Python 3.11 when available. If Windows blocks the automatically downloaded runtime, install [Python 3.11 for Windows](https://www.python.org/downloads/windows/) with the Python launcher enabled and retry. Later launches work offline. See the model terms below before use.
 
 The same launcher works from an extracted GitHub source ZIP. To repair the installation, run `"Run AI Face Camera.cmd" --setup` from the extracted folder.
 
@@ -40,12 +41,12 @@ For a steadier preview, the app follows camera motion before smoothing small lan
 
 ## Choose coverage
 
-Use **Coverage** beside the reference photo. You can change this while the camera runs.
+Use **Coverage** next to **Remove** and **Choose image** or **Replace image**. You can change this while the camera runs.
 
 | Setting | Effect |
 | --- | --- |
-| Face | Swap the face through the forehead, cheeks and jaw. |
-| Head (default) | Also match skin and hair tones, with hair detail where the two hair regions overlap. |
+| Face (default) | Swap the face through the forehead, cheeks and jaw. |
+| Head | Also match skin and hair tones, with hair detail where the two hair regions overlap. |
 | Person | Extend the match to exposed skin and clothing colors. |
 
 For Head or Person, include hair or clothing in the same single-person portrait. Missing regions stay unchanged. The camera supplies the hairstyle outline, body shape, clothing cut, pose and background. These modes cannot reconstruct an unseen back of the head or replace an entire body. If the optional segmentation model is missing, the app uses Face mode.
@@ -74,7 +75,7 @@ Windows adapters are listed by name using their DirectML device indices. If GPU 
 
 The app reads the portrait in its original and mirrored orientations and combines the two face descriptors. It preserves more of the generated eye, nose and lip shape, matching the surrounding skin near the boundary. Between model updates, the AI preview follows your eyelids, iris positions, inner and outer lip contours, nose bridge, tip and nostrils. It increases the live eye and mouth contribution during gaze changes, blinks and speech.
 
-For more detail, use even light and move close enough that your face fills much of the frame. If your webcam supports **1280 × 720**, try that setting for a larger preview. Higher resolutions can lower the processing rate. HyperSwap generates a native 256 × 256 face. The optional enhancer refines the texture at 1024 × 1024. Fine detail still depends on lighting, focus and the size of the face in the camera frame.
+For more detail, use even light and move close enough that your face fills much of the frame. If your webcam supports **1280 × 720**, try that setting for a larger preview. Higher resolutions can lower the processing rate. SimSwap takes a 512 × 512 crop directly from the camera image and generates a native 512 × 512 face. The first result can appear while the optional 1024 × 1024 refinement runs in the background. On slower processors, a new angle may take a few seconds to refresh. Fine detail still depends on lighting, focus and the size of the face in the camera frame.
 
 The app blends the previous frame while tracking the next. It keeps only the latest waiting camera frame and reuses full-quality textures when the aligned face, lighting, pose and expression remain nearly unchanged. Set `REUSE_STABLE_TEXTURE = False` to disable reuse. Adjust `ENHANCEMENT_STRENGTH` from 0 to 1 to control how much of the enhanced detail appears in the preview.
 
@@ -82,17 +83,19 @@ The app tracks 478 facial landmarks, including their depth, to follow sideways t
 
 If a webcam does not appear, connect it and click **Refresh**. If Windows blocks access, open **Settings → Privacy & security → Camera** and check camera access for desktop apps.
 
+For quicker blinks, gaze changes and lip movement, lower `EXPRESSION_MOTION` slightly from 0.008. Raise it if movement looks jittery. Increase `SKIN_TONE_MATCH` from 0.54 for a closer match to the camera complexion or reduce it to keep more of the generated color.
+
 Edit [config.py](config.py) and restart the app to tune the preview. Reduce `FACE_SHARPNESS` if edges look too strong, or lower `LIVE_TEXTURE` if the camera is noisy. Both range from 0 to 1. Set `ENHANCE_FACE = False` to skip super-resolution on slower machines. The same file controls capture settings, CPU threads, edge feathering, skin tone matching and the transition between predictions.
 
 Raise `REFERENCE_LIKENESS` toward 1 to preserve more reference proportions. Lower it for closer alignment with your own features. `LIVE_IDENTITY_SUPPRESSION` reduces traces of the camera face during generation using a temporary local descriptor. The effect fades as you turn. Set it to 0 to skip encoding the camera crop. `GPU_IDENTITY_REFINEMENT` controls the strength of the second swap in Refined mode. Hybrid mode requires the enhancer.
 
-## Update from 0.1.8
+## Update from 0.1.9
 
-For an existing source checkout, close the app and run `.\.venv\Scripts\python.exe .\setup_models.py` once. Setup verifies existing files and downloads the new 403 MB generator. Older model files can remain in the same folder. For a Windows ZIP, extract the new version into its own folder and use the included launcher.
+For an existing source checkout, close the app and run `.\.venv\Scripts\python.exe .\setup_models.py` once. Setup verifies existing files and downloads the new 512 px generator and identity converter (about 261 MB total). Older model files can remain in the same folder. For a Windows ZIP, extract the new version into its own folder and use the included launcher.
 
 ## Set up a fresh clone
 
-Git excludes the environment and model weights. On a new Windows checkout with Python 3.11 installed, review the model terms below, then run these commands once in PowerShell. The model setup downloads about 604 MB and verifies the files. The camera app itself runs offline.
+Git excludes the environment and model weights. On a new Windows checkout with Python 3.11 installed, review the model terms below, then run these commands once in PowerShell. The model setup downloads about 462 MB and verifies the files. The camera app itself runs offline.
 
 ```powershell
 py -3.11 -m venv .venv
@@ -115,6 +118,6 @@ The [MediaPipe canonical mesh](https://github.com/google-ai-edge/mediapipe/blob/
 
 The models folder contains [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), [MediaPipe Face Mesh converted to ONNX](https://huggingface.co/FreeHugsForRobots/ps-face-landmarks), and the [ArcFace identity encoder](https://huggingface.co/facefusion/models-3.0.0/tree/728b9659bd9691bf32cbf7f61af478d94b7ba81e). Keep the files together. The [InsightFace model terms](https://github.com/deepinsight/insightface#license) limit the pretrained weights to non-commercial research.
 
-The [HyperSwap 1A generator](https://huggingface.co/facefusion/models-3.3.0/blob/6271ab1c4619ceb2e534d65e0ec973f22a9aec38/hyperswap_1a_256.onnx) uses the normalized identity vector and returns a face and a mask. Review the publisher's [ResearchRAIL-MS terms](https://github.com/facefusion/facefusion-labs/blob/master/hyperswap/LICENSE.md) before use.
+The [SimSwap 512 model](https://huggingface.co/facefusion/models-3.0.0/blob/728b9659bd9691bf32cbf7f61af478d94b7ba81e/simswap_unofficial_512.onnx) is an unofficial ONNX export. The [CrossFace converter](https://huggingface.co/facefusion/models-3.4.0/blob/048c61c265ba4dc737b43856e007c97be330c621/crossface_simswap.onnx) maps the ArcFace descriptor to the identity input expected by SimSwap. Review the [SimSwap license](https://github.com/neuralchen/SimSwap#license) before use.
 
-The optional [Real-ESRGAN general x4v3 model](https://huggingface.co/vlad-grig/realesr-general-x4v3-onnx) upscales generated face textures from 256 × 256 to 1024 × 1024 before blending. Its license is included in the models folder.
+The optional [Real-ESRGAN general x4v3 model](https://huggingface.co/vlad-grig/realesr-general-x4v3-onnx) adds a 1024 × 1024 detail layer from a half-size copy. The full 512 × 512 swap remains the base layer. The model license is included in the models folder.

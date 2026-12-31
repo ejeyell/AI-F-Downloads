@@ -3,11 +3,11 @@ setlocal
 pushd "%~dp0" || exit /b 1
 
 if /i "%~1"=="--setup" goto setup
-if exist "models\hyperswap_1a_256.onnx" if exist ".venv\app-ready" if exist ".venv\Scripts\pythonw.exe" goto launch
+if exist "models\simswap_unofficial_512.onnx" if exist "models\crossface_simswap.onnx" if exist ".venv\app-ready" if exist ".venv\Scripts\pythonw.exe" goto launch
 
 :setup
 echo Setting up AI Face Camera for Windows x64...
-echo The first run downloads Python, libraries, and about 604 MB of local models.
+echo The first run downloads Python, libraries, and about 462 MB of local models.
 echo Model terms and setup details are in README.md.
 set "UV_CACHE_DIR=%CD%\.setup\cache"
 set "UV_PYTHON_INSTALL_DIR=%CD%\.setup\python"

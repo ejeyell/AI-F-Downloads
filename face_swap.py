@@ -521,6 +521,18 @@ def _smoothstep(value: np.ndarray) -> np.ndarray:
     return t * t * (3 - 2 * t)
 
 
+def _opening(contour: np.ndarray) -> float:
+    """Measure three lid or lip gaps normal to the line between corners."""
+    q = len(contour) // 4
+    across = contour[2 * q] - contour[0]
+    normal = np.float32([-across[1], across[0]])
+    upper = contour[q - 1:q + 2]
+    lower = contour[3 * q + 1:3 * q - 2:-1]
+    gaps = np.abs((lower - upper) @ normal)
+    # One noisy landmark should not open or close the entire mouth.
+    return float(np.partition(gaps, 1)[1] / max(1, across @ across))
+
+
 def _face_masks(
     local: np.ndarray, source: np.ndarray, shape: tuple[int, int]
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -552,21 +564,21 @@ def _face_masks(
     for index, contour in enumerate([*EYES, INNER_LIPS]):
         live = local[contour]
         predicted = source[contour]
-        quarter = len(contour) // 4
-        live_gap = np.linalg.norm(live[quarter] - live[3 * quarter])
-        predicted_gap = np.linalg.norm(predicted[quarter] - predicted[3 * quarter])
-        live_span = np.linalg.norm(live[0] - live[2 * quarter])
-        predicted_span = np.linalg.norm(predicted[0] - predicted[2 * quarter])
-        opening = live_gap / max(1, live_span)
-        change = abs(opening - predicted_gap / max(1, predicted_span))
+        opening = _opening(live)
+        change = abs(opening - _opening(predicted))
         if contour is INNER_LIPS:
-            strength = min(1.0, max(0.45 + opening * 6, change * 6))
-            padding = 0.008
+            strength = min(1.0, max(0.55 + opening * 7, change * 8))
+            padding = 0.010
+            # Move the live lip line with speech so stale teeth don't show
+            # when the camera mouth has already closed.
+            if change > 0.025:
+                outer = np.rint(local[OUTER_LIPS] * 16).astype(np.int32)
+                cv2.fillPoly(keep_live, [outer], min(0.65, 3 * (change - 0.025)), shift=4)
         else:
             iris = IRISES[index]
             gaze = np.linalg.norm(_gaze(local, contour, iris) - _gaze(source, contour, iris))
-            strength = min(1.0, max(0.36 + 5 * gaze, (0.22 - opening) * 10, change * 6))
-            padding = 0.012
+            strength = min(1.0, max(0.52 + 8 * gaze, (0.24 - opening) * 10, change * 8))
+            padding = 0.014
         margin = max(1, round(width * min(0.08, 0.22 * change + padding)))
         # Subpixel coordinates avoid a one-pixel jump as the lips move slowly.
         polygon = np.rint(live * 16).astype(np.int32)
@@ -606,7 +618,8 @@ def _lighting_change(
     # Weight before shrinking. Otherwise a single pixel of background, hair
     # or crop padding can change the color of a whole block of cheek pixels.
     weights = cv2.resize(opacity, (48, 48), interpolation=cv2.INTER_AREA)
-    weighted = cv2.resize(residual * opacity[:, :, None], (48, 48), interpolation=cv2.INTER_AREA)
+    masked = cv2.multiply(residual, cv2.merge((opacity, opacity, opacity)))
+    weighted = cv2.resize(masked, (48, 48), interpolation=cv2.INTER_AREA)
     local = _mean_offset(weighted, weights, face_width * EDGE_TONE_RADIUS, size)
     return cv2.blendLinear(broad, -local, interior, 1 - interior)
 
@@ -701,9 +714,10 @@ def _render_view(
     residual = cv2.subtract(warped, region, dtype=cv2.CV_32F)
     face_width = float(np.linalg.norm(local[234] - local[454]))
     residual += _lighting_change(region, lighting, residual, opacity, interior, face_width)
-    residual += (_fine_detail(region, warped, local) * interior)[:, :, None]
+    detail = _fine_detail(region, warped, local) * interior
+    cv2.add(residual, cv2.merge((detail, detail, detail)), dst=residual)
     opacity *= min(1, (REPROJECT_LIMIT - distance) / 10)
-    return opacity[:, :, None] * residual
+    return cv2.multiply(residual, cv2.merge((opacity, opacity, opacity)))
 
 
 def blend_face(
@@ -728,6 +742,6 @@ def blend_face(
         earlier = _render_view(region, local, previous, pose, depth)
         if earlier is not None:
             detail = cv2.addWeighted(earlier, 1 - mix, detail, mix, 0)
-    result = region + detail
-    region[:] = np.clip(np.rint(result), 0, 255)
+    # Round and saturate in one step inside the camera's face region.
+    cv2.add(region, detail, dst=region, dtype=cv2.CV_8U)
     return True

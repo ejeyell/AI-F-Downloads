@@ -6,7 +6,7 @@ from math import atan2, degrees, hypot
 import cv2
 import numpy as np
 
-from config import AUTO_LIGHTING, TRACKING_RESPONSE
+from config import AUTO_LIGHTING, EXPRESSION_MOTION, TRACKING_RESPONSE
 from geometry import TRIANGLES
 
 
@@ -88,8 +88,21 @@ def stabilize_mesh(measured: np.ndarray, predicted: np.ndarray,
     floor = float(np.clip(TRACKING_RESPONSE, 0.05, 1))
     weight = floor + (1 - floor) * np.minimum(1, (motion / 0.022) ** 2)
     for ids in features:
-        speed = np.sqrt(np.mean(motion[ids] ** 2))
-        response = floor + (1 - floor) * min(1, (speed / 0.012) ** 2)
+        # A blink or syllable can move just one half of a contour. Let the
+        # faster half set its response instead of averaging in a still lid.
+        if len(ids) in (16, 20):
+            speeds = motion[ids].reshape(2, -1)
+            speed = np.sqrt(np.max(np.mean(speeds * speeds, axis=1)))
+            threshold = EXPRESSION_MOTION
+        elif len(ids) == 5:
+            # Iris points move together during a glance. Average their
+            # direction to reject independent landmark shimmer.
+            speed = np.linalg.norm(delta[ids, :2].mean(axis=0)) / size
+            threshold = EXPRESSION_MOTION * 0.65
+        else:
+            speed = np.sqrt(np.mean(motion[ids] ** 2))
+            threshold = 0.012
+        response = floor + (1 - floor) * min(1, (speed / max(threshold, 1e-5)) ** 2)
         weight[ids] = np.maximum(weight[ids], response)
     result = predicted + weight[:, None] * delta
     # Depth is noisier than image position. Smooth it independently so the

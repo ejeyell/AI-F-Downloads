@@ -5,6 +5,7 @@ from threading import Event
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
@@ -42,13 +43,16 @@ class ProcessingModeTests(TestCase):
     def test_camera_identity_adjustment_respects_turns_and_original_photo(self):
         synth = Synthesizer.__new__(Synthesizer)
         synth._descriptor = Mock(return_value=np.float32([[0, 1]]))
-        live = np.zeros((256, 256, 3), np.uint8)
+        live = np.zeros((512, 512, 3), np.uint8)
+        points = np.zeros((478, 2), np.float32)
+        points[[33, 133, 362, 263, 1, 61, 291]] = [[130, 210], [210, 210],
+            [290, 210], [370, 210], [250, 290], [180, 380], [320, 380]]
         reference = Portrait(np.float32([[1, 0]]))
-        front = synth._identity(live, reference, Pose(0, 0))
+        front = synth._identity(live, points, reference, Pose(0, 0))
         self.assertEqual(synth._descriptor.call_args.args[0].shape, (112, 112, 3))
         self.assertAlmostEqual(np.linalg.norm(front), 1, places=5)
         self.assertLess(front[0, 1], 0)
-        side = synth._identity(live, reference, Pose(50, 0))
+        side = synth._identity(live, points, reference, Pose(50, 0))
         np.testing.assert_array_equal(side, [[1, 0]])
         np.testing.assert_array_equal(reference.identity, [[1, 0]])
         synth._descriptor.assert_called_once()
@@ -58,17 +62,18 @@ class ProcessingModeTests(TestCase):
     @patch("devices.HYBRID_VRAM_LIMIT_MB", 2048)
     def test_pass_counts_and_mirror_alignment(self):
         # A left-to-right gradient catches a missing flip in the second pass.
-        live = np.zeros((256, 256, 3), np.uint8)
-        live[:] = np.arange(256, dtype=np.uint8)[None, :, None]
+        live = np.zeros((512, 512, 3), np.uint8)
+        live[:] = np.repeat(np.arange(256, dtype=np.uint8), 2)[None, :, None]
 
         def generate(outputs, inputs):
             target = inputs["target"]
-            self.assertEqual(target.shape, (1, 3, 256, 256))
-            self.assertEqual((target.min(), target.max()), (-1, 1))
-            result = [target.copy()]
-            if "mask" in outputs:
-                result.append(np.ones((1, 1, 256, 256), np.float32))
-            return result
+            self.assertEqual(target.shape, (1, 3, 512, 512))
+            self.assertEqual((target.min(), target.max()), (0, 1))
+            self.assertEqual(outputs, ["output"])
+            return [target.copy()]
+
+        def enhance(_, inputs):
+            return [inputs["input"].repeat(4, axis=2).repeat(4, axis=3)]
 
         for device, swaps, enhancements in [(CPU, 1, 1), (INTEGRATED, 2, 2), (DEDICATED, 1, 2)]:
             with self.subTest(device=device):
@@ -77,24 +82,38 @@ class ProcessingModeTests(TestCase):
                 synth.generator = Mock()
                 synth.enhancer = Mock()
                 synth.generator.run.side_effect = generate
-                synth.enhancer.run.side_effect = lambda _, inputs: [inputs["input"].copy()]
+                synth.enhancer.run.side_effect = enhance
                 portrait = Portrait(np.ones((1, 512), np.float32))
-                result = synth._generate(live, np.zeros((478, 2)), portrait, Pose(0, 0))
+                initial = Future()
+                result = synth._generate(live, np.zeros((478, 2)), portrait, Pose(0, 0),
+                                         initial=initial)
                 self.assertEqual(synth.generator.run.call_count, swaps)
                 self.assertEqual(synth.enhancer.run.call_count, enhancements)
-                np.testing.assert_array_equal(result.pixels, live)
-                self.assertEqual(result.size, 256)
-                self.assertTrue(np.all(result.mask > 0.99))
+                np.testing.assert_array_equal(initial.result(timeout=1).pixels, live)
+                self.assertEqual(result.size, 512)
+                self.assertEqual(result.pixels.shape, (1024, 1024, 3))
+                np.testing.assert_allclose(result.pixels, cv2.resize(live, (1024, 1024)), atol=1)
+
+    def test_raw_encoder_magnitudes_reach_the_identity_converter(self):
+        synth = Synthesizer.__new__(Synthesizer)
+        synth.encoder = Mock()
+        synth.converter = Mock()
+        synth.encoder.run.side_effect = [[np.float32([[4, 0]])], [np.float32([[0, 8]])]]
+        synth.converter.run.return_value = [np.float32([[3, 4]])]
+        embedding = synth._descriptor(np.zeros((112, 112, 3), np.uint8))
+        np.testing.assert_array_equal(synth.converter.run.call_args.args[1]["input"], [[3, 2]])
+        np.testing.assert_allclose(embedding, [[0.6, 0.8]])
 
     @patch("synthesis.REUSE_STABLE_TEXTURE", True)
-    @patch("synthesis.aligned_face")
+    @patch("synthesis._alignment")
     def test_only_equivalent_full_views_reuse_a_completed_texture(self, align):
         synth = Synthesizer.__new__(Synthesizer)
         synth._pool = Mock()
         synth._pending = synth._last_request = None
-        frame = np.full((256, 256, 3), 110, np.uint8)
-        points = np.zeros((478, 2), np.float32)
-        align.return_value = frame, points, None
+        synth._initial = Future()
+        frame = np.full((640, 640, 3), 110, np.uint8)
+        points = np.full((478, 2), 320, np.float32)
+        align.return_value = np.float32([[1, 0, -64], [0, 1, -64]])
         portrait = Portrait(np.zeros((1, 512), np.float32))
         pose = Pose(0, 0)
         result = Prediction(frame, points, frame, pose)
@@ -112,7 +131,8 @@ class ProcessingModeTests(TestCase):
         self.assertIsNone(update())
         self.assertIs(update(), result)
         self.assertIsNone(update())
-        self.assertEqual(align.call_args.args[2], 256)
+        self.assertEqual(align.call_args.args[1], 512)
+        self.assertEqual(synth._pool.submit.call_args.args[1].shape, (512, 512, 3))
         self.assertEqual(synth._pool.submit.call_count, 1)
         points[13, 1] += 4
         update()
@@ -124,6 +144,25 @@ class ProcessingModeTests(TestCase):
         synth.reset()
         update()
         self.assertEqual(synth._pool.submit.call_count, 5)
+
+    def test_first_native_preview_is_consumed_once_and_cannot_cross_a_reset(self):
+        synth = Synthesizer.__new__(Synthesizer)
+        synth._pending = Future()
+        synth._initial = Future()
+        preview = Mock(spec=Prediction)
+        synth._initial.set_result(preview)
+        args = (Mock(), Mock(), Mock(), Pose(0, 0))
+        self.assertIs(synth.update(*args), preview)
+        self.assertIsNone(synth.update(*args))
+        synth.reset()
+        # A different portrait is selected while a worker is still running.
+        old_preview = synth._initial
+        synth._pending = Future()
+        synth._pending.set_running_or_notify_cancel()
+        synth.reset()
+        synth._pending = Future()
+        old_preview.set_result(preview)
+        self.assertIsNone(synth.update(*args))
 
     def test_filtered_texture_is_cached_without_downsizing_the_source(self):
         large = np.zeros((1024, 1024, 3), np.uint8)

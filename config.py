@@ -3,7 +3,7 @@
 from pathlib import Path
 
 APP_NAME = "AI Face Camera"
-APP_VERSION = "0.1.9"
+APP_VERSION = "0.1.10"
 
 # Window dimensions in Qt's device-independent pixels.
 WINDOW_SIZE = (1120, 740)
@@ -30,10 +30,11 @@ MIN_REFERENCE_FACE_WIDTH = 80
 
 # Local ONNX models. Neither the camera nor the photo requires a network connection.
 MODEL_DIR = Path(__file__).resolve().parent / "models"
-# The generator and its alignment are a matched pair. The ONNX input and
-# output are both 256 x 256, independent of the camera and panel dimensions.
-SWAP_MODEL = "hyperswap_1a_256.onnx"
-SWAP_SIZE = 256
+# SimSwap uses a matched identity converter and a native 512 px input
+# and output. Camera resolution and display scaling are independent.
+SWAP_MODEL = "simswap_unofficial_512.onnx"
+IDENTITY_CONVERTER = "crossface_simswap.onnx"
+SWAP_SIZE = 512
 # Detection uses a square input. Use multiples of 32. Smaller inputs reduce CPU load.
 LIVE_DETECTION_SIZE = 320
 PHOTO_DETECTION_SIZE = 640
@@ -72,7 +73,7 @@ RECOVERY_CONFIDENCE = 0.46  # always verify these weaker detections with the fac
 AUTO_LIGHTING = True
 # The optional local portrait segmenter matches the reference palette.
 # Choose "Face", "Head" (hair and skin) or "Person" (also clothing).
-DEFAULT_COVERAGE = "Head"
+DEFAULT_COVERAGE = "Face"
 COLOR_TRANSFER = 0.62  # 0 to 1. Keep the live lighting, shading and fabric texture.
 SEGMENT_INTERVAL = 0.25  # minimum seconds between background mask updates
 # A full detector pass periodically corrects drift from landmark tracking.
@@ -80,7 +81,10 @@ DETECTION_INTERVAL = 5  # processed frames
 # Fraction of small landmark changes to accept per frame. Lower values steady
 # the image. Head movement, speech and blinks can still update immediately.
 TRACKING_RESPONSE = 0.18  # 0.05 to 1.0
-# Use local Real-ESRGAN to refine the 256 px face at 1024 px when available.
+# Relative movement that makes an eye or lip contour update immediately.
+# Lower values follow subtle expressions faster but can reveal webcam noise.
+EXPRESSION_MOTION = 0.008  # fraction of face height
+# Retain the native 512 px face and refine its detail at 1024 px when available.
 ENHANCE_FACE = True
 ENHANCER_FILE = MODEL_DIR / "realesr-general-x4v3.onnx"
 # Blend fine detail with the native model to avoid drawing artificial hair.
@@ -95,7 +99,7 @@ LIVE_TEXTURE = 0.85  # Fine luminance detail from the current camera frame.
 
 # Width of the gradual transition at the face boundary, relative to face width.
 # Use 0.12 to 0.25 for a narrower or wider transition.
-FACE_EDGE_FEATHER = 0.14
+FACE_EDGE_FEATHER = 0.16
 # Radius for matching the nearby camera color along the face outline.
 # Smaller values follow local shadows more closely, larger ones smooth noise.
 EDGE_TONE_RADIUS = 0.045  # fraction of the face width
@@ -104,4 +108,4 @@ EDGE_TONE_RADIUS = 0.045  # fraction of the face width
 LIGHTING_RADIUS = 0.19
 # Match the webcam's complexion in the generated face, from 0 to 1.
 # Exposure changes during movement are corrected separately.
-SKIN_TONE_MATCH = 0.38
+SKIN_TONE_MATCH = 0.54

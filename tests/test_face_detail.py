@@ -7,9 +7,9 @@ import numpy as np
 
 from face_swap import (
     BROWS, EYES, INNER_LIPS, IRISES, NOSE, OUTER_LIPS, OUTLINE, FaceEngine,
-    _face_masks, _fine_detail, _gaze, _sampling_map, blend_face, expression_points,
+    _face_masks, _fine_detail, _gaze, _opening, _sampling_map, blend_face, expression_points,
 )
-from synthesis import Prediction, _sample_crop, aligned_face
+from synthesis import Prediction, _match_chroma, _sample_crop, aligned_face
 from tracking import Pose
 
 
@@ -37,23 +37,44 @@ def landmarks() -> np.ndarray:
 
 
 class FaceDetailTests(unittest.TestCase):
-    def test_native_256_warp_samples_both_halves_and_respects_generator_mask(self):
+    def test_native_512_warp_samples_both_halves_and_respects_visibility(self):
         live = np.full((200, 200, 3), 120, np.uint8)
         points = landmarks()
         pose = Pose(0, 0)
-        lighting, aligned, support = aligned_face(live, points, 256, pose)
+        lighting, aligned, support = aligned_face(live, points, 512, pose)
         pixels = np.full_like(lighting, 75)
-        pixels[:, 128:] = 170
+        pixels[:, 256:] = 170
         prediction = Prediction(pixels, aligned, lighting, pose, support)
         result = live.copy()
         self.assertTrue(blend_face(result, points, prediction, pose))
         self.assertLess(result[100, 75, 0], 95)
         self.assertGreater(result[100, 125, 0], 150)
-        prediction.mask = np.ones((256, 256), np.float32)
-        prediction.mask[:, 128:] = 0
+        prediction.mask = np.ones((512, 512), np.float32)
+        prediction.mask[:, 256:] = 0
         result = live.copy()
         self.assertTrue(blend_face(result, points, prediction, pose))
         np.testing.assert_array_equal(result[100, 125], live[100, 125])
+
+    def test_aperture_is_robust_to_roll_and_one_bad_landmark(self):
+        points = landmarks()
+        for ids in [*EYES, INNER_LIPS]:
+            shape = points[ids]
+            gap = _opening(shape)
+            self.assertGreater(gap, 0)
+            rotated = shape @ np.float32([[0, 2], [-2, 0]]) + 200
+            self.assertAlmostEqual(_opening(rotated), gap, places=5)
+            rotated[len(ids) // 4, 0] += 50
+            self.assertAlmostEqual(_opening(rotated), gap, places=5)
+
+    def test_skin_color_smoothing_preserves_light_and_dark_detail(self):
+        live = np.full((64, 64, 3), 140, np.uint8)
+        live[:, 32:] = 70
+        generated = live.copy()
+        generated[::2, :, 0] += 24
+        generated[::2, :, 1] -= 12
+        matched = _match_chroma(generated, live)
+        self.assertLess(matched[:, 10, 0].std(), 2)
+        self.assertGreater(matched[:, 31].mean() - matched[:, 32].mean(), 65)
 
     def test_reducing_a_large_face_averages_detail_without_pixel_phase_flicker(self):
         # Single point sampling turns alternating fine lines into a solid

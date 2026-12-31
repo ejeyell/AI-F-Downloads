@@ -5,6 +5,7 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, Signal, Slot
 from PySide6.QtGui import QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -18,11 +19,31 @@ from config import REFERENCE_IMAGE_FILTER, REFERENCE_PREVIEW_MAX_EDGE
 from synthesis import Portrait
 
 
+class _PortraitStatus(QLabel):
+    """Keep the detection result readable when the filename is too wide."""
+
+    _status = ""
+
+    def set_path(self, path: Path | None) -> None:
+        self._status = f"1 face detected · Ready · {path.name}" if path else ""
+        self.setToolTip(str(path) if path else "")
+        self._refresh()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        self.setText(self.fontMetrics().elidedText(
+            self._status, Qt.TextElideMode.ElideRight, self.contentsRect().width()
+        ))
+
+
 class ReferencePanel(QFrame):
     check_requested = Signal(QImage)
     changed = Signal()
 
-    def __init__(self, coverage: QVBoxLayout | None = None) -> None:
+    def __init__(self, coverage: QComboBox | None = None) -> None:
         super().__init__()
         self.setObjectName("card")
         self.reference_path: Path | None = None
@@ -38,7 +59,7 @@ class ReferencePanel(QFrame):
         self._guidance = QLabel(objectName="secondary", wordWrap=True)
         self._guidance.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.show_guidance("Face")
-        self._detail = QLabel(objectName="secondary", textFormat=Qt.TextFormat.PlainText)
+        self._detail = _PortraitStatus(objectName="secondary", textFormat=Qt.TextFormat.PlainText)
         self._detail.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._detail.setStyleSheet("color: #8ee6c1")
         self._error = QLabel(objectName="referenceError", textFormat=Qt.TextFormat.PlainText)
@@ -64,7 +85,11 @@ class ReferencePanel(QFrame):
         layout.addWidget(self._thumbnail)
         layout.addLayout(info, 1)
         if coverage is not None:
-            layout.addLayout(coverage)
+            label = QLabel("Coverage", objectName="fieldLabel")
+            label.setBuddy(coverage)
+            coverage.setAccessibleName("Coverage")
+            layout.addWidget(label)
+            layout.addWidget(coverage)
         layout.addWidget(self._remove)
         layout.addWidget(self._choose)
         self.clear_image()
@@ -132,9 +157,8 @@ class ReferencePanel(QFrame):
             return
         self.portrait = portrait
         self.reference_path = path
-        self._detail.setText(f"1 face detected · Ready · {path.name}")
+        self._detail.set_path(path)
         self._detail.show()
-        self._detail.setToolTip(str(path))
         # Scale at the screen's pixel density so the thumbnail stays sharp on Windows.
         density = self._thumbnail.devicePixelRatioF()
         edge = round(54 * density)
@@ -153,9 +177,8 @@ class ReferencePanel(QFrame):
         self.reference_path = None
         self._thumbnail.clear()
         self._thumbnail.setText("—")
-        self._detail.clear()
+        self._detail.set_path(None)
         self._detail.hide()
-        self._detail.setToolTip("")
         self._choose.setText("Choose image…")
         self._remove.hide()
         self._error.hide()

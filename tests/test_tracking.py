@@ -8,7 +8,7 @@ import numpy as np
 
 from appearance import ANCHORS, Parts, _parts, transfer
 from config import DETECTION_INTERVAL, MODEL_DIR
-from face_swap import EYES, FEATURES, INNER_LIPS, FaceEngine
+from face_swap import EYES, FEATURES, INNER_LIPS, IRISES, FaceEngine
 from geometry import reflect, surface_map
 from tracking import Pose, follow_motion, head_pose, normalize_light, stabilize_mesh, tracking_box
 
@@ -47,6 +47,20 @@ class TrackingTests(unittest.TestCase):
         result = stabilize_mesh(current, initial, FEATURES)
         np.testing.assert_allclose(result[lid], current[lid], atol=0.1)
         np.testing.assert_allclose(result[lower_lip], current[lower_lip], atol=0.1)
+
+    def test_subtle_glance_and_lower_lip_move_before_the_rest_of_the_face(self):
+        initial = face()
+        current = initial.copy()
+        iris = IRISES[1]
+        lower = INNER_LIPS[11:]
+        current[iris, 0] += 1.2
+        current[lower, 1] += 1.7
+        current[100, 1] += 1.7
+        result = stabilize_mesh(current, initial, FEATURES)
+        self.assertGreater((result[iris, 0] - initial[iris, 0]).mean(), 1.0)
+        self.assertGreater((result[lower, 1] - initial[lower, 1]).mean(), 1.4)
+        self.assertLess(result[100, 1] - initial[100, 1], 0.8)
+        np.testing.assert_array_equal(result[IRISES[0]], initial[IRISES[0]])
 
     def test_periodic_detection_keeps_the_current_face_with_a_larger_bystander(self):
         mesh = face()
