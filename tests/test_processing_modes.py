@@ -1,14 +1,19 @@
 """Verify processor selection and quality passes without GPU hardware or models."""
 
+from concurrent.futures import Future
+from threading import Event
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import numpy as np
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QImage
 
 from devices import CPU, Device
+from face_swap import TrackedFrame
 import inference
 from processing import FaceWorker
-from synthesis import Portrait, Synthesizer
+from synthesis import Portrait, Prediction, Synthesizer
 from tracking import Pose
 
 
@@ -37,9 +42,10 @@ class ProcessingModeTests(TestCase):
     def test_camera_identity_adjustment_respects_turns_and_original_photo(self):
         synth = Synthesizer.__new__(Synthesizer)
         synth._descriptor = Mock(return_value=np.float32([[0, 1]]))
-        live = np.zeros((128, 128, 3), np.uint8)
+        live = np.zeros((256, 256, 3), np.uint8)
         reference = Portrait(np.float32([[1, 0]]))
         front = synth._identity(live, reference, Pose(0, 0))
+        self.assertEqual(synth._descriptor.call_args.args[0].shape, (112, 112, 3))
         self.assertAlmostEqual(np.linalg.norm(front), 1, places=5)
         self.assertLess(front[0, 1], 0)
         side = synth._identity(live, reference, Pose(50, 0))
@@ -52,21 +58,111 @@ class ProcessingModeTests(TestCase):
     @patch("devices.HYBRID_VRAM_LIMIT_MB", 2048)
     def test_pass_counts_and_mirror_alignment(self):
         # A left-to-right gradient catches a missing flip in the second pass.
-        live = np.zeros((128, 128, 3), np.uint8)
-        live[:, :, 0] = np.arange(128)
+        live = np.zeros((256, 256, 3), np.uint8)
+        live[:] = np.arange(256, dtype=np.uint8)[None, :, None]
+
+        def generate(outputs, inputs):
+            target = inputs["target"]
+            self.assertEqual(target.shape, (1, 3, 256, 256))
+            self.assertEqual((target.min(), target.max()), (-1, 1))
+            result = [target.copy()]
+            if "mask" in outputs:
+                result.append(np.ones((1, 1, 256, 256), np.float32))
+            return result
+
         for device, swaps, enhancements in [(CPU, 1, 1), (INTEGRATED, 2, 2), (DEDICATED, 1, 2)]:
             with self.subTest(device=device):
                 synth = Synthesizer.__new__(Synthesizer)
                 synth.device = device
                 synth.generator = Mock()
                 synth.enhancer = Mock()
-                synth.generator.run.side_effect = lambda _, inputs: [inputs["target"].copy()]
+                synth.generator.run.side_effect = generate
                 synth.enhancer.run.side_effect = lambda _, inputs: [inputs["input"].copy()]
                 portrait = Portrait(np.ones((1, 512), np.float32))
                 result = synth._generate(live, np.zeros((478, 2)), portrait, Pose(0, 0))
                 self.assertEqual(synth.generator.run.call_count, swaps)
                 self.assertEqual(synth.enhancer.run.call_count, enhancements)
                 np.testing.assert_array_equal(result.pixels, live)
+                self.assertEqual(result.size, 256)
+                self.assertTrue(np.all(result.mask > 0.99))
+
+    @patch("synthesis.REUSE_STABLE_TEXTURE", True)
+    @patch("synthesis.aligned_face")
+    def test_only_equivalent_full_views_reuse_a_completed_texture(self, align):
+        synth = Synthesizer.__new__(Synthesizer)
+        synth._pool = Mock()
+        synth._pending = synth._last_request = None
+        frame = np.full((256, 256, 3), 110, np.uint8)
+        points = np.zeros((478, 2), np.float32)
+        align.return_value = frame, points, None
+        portrait = Portrait(np.zeros((1, 512), np.float32))
+        pose = Pose(0, 0)
+        result = Prediction(frame, points, frame, pose)
+
+        def submit(*_):
+            job = Future()
+            job.set_result(result)
+            return job
+
+        synth._pool.submit.side_effect = submit
+
+        def update():
+            return synth.update(frame, points, portrait, pose)
+
+        self.assertIsNone(update())
+        self.assertIs(update(), result)
+        self.assertIsNone(update())
+        self.assertEqual(align.call_args.args[2], 256)
+        self.assertEqual(synth._pool.submit.call_count, 1)
+        points[13, 1] += 4
+        update()
+        frame += 10
+        update()
+        pose = Pose(12, 0)
+        update()
+        self.assertEqual(synth._pool.submit.call_count, 4)
+        synth.reset()
+        update()
+        self.assertEqual(synth._pool.submit.call_count, 5)
+
+    def test_filtered_texture_is_cached_without_downsizing_the_source(self):
+        large = np.zeros((1024, 1024, 3), np.uint8)
+        prediction = Prediction(large, np.zeros((478, 2)), large[:256, :256], Pose(0, 0))
+        first = prediction.texture(389)
+        self.assertGreaterEqual(first.shape[0], 389)
+        self.assertIs(prediction.texture(391), first)
+        self.assertIs(prediction.texture(1024), large)
+
+    def test_tracking_can_overlap_a_render_without_reordering_results(self):
+        worker = FaceWorker()
+        worker.engine = Mock()
+        image = QImage(64, 64, QImage.Format.Format_RGB888)
+        entered, release = Event(), Event()
+        frame = Mock(spec=TrackedFrame, original=image)
+
+        def delayed():
+            entered.set()
+            release.wait(timeout=3)
+            return image, "Face swap active"
+
+        frame.render.side_effect = delayed
+        worker.engine.track_frame.side_effect = [frame, (image, "Looking for a face")]
+        results, ready = [], []
+        worker.processed.connect(lambda n, _, status: results.append((n, status)),
+                                 Qt.ConnectionType.DirectConnection)
+        worker.ready.connect(lambda: ready.append(True), Qt.ConnectionType.DirectConnection)
+        try:
+            worker.process(1, image, Mock(), "Face")
+            self.assertTrue(entered.wait(timeout=2))
+            self.assertEqual(ready, [True])
+            self.assertFalse(results)
+            release.set()
+            worker.process(2, image, Mock(), "Face")
+            self.assertEqual(results, [(1, "Face swap active"), (2, "Looking for a face")])
+            self.assertEqual(len(ready), 2)
+        finally:
+            release.set()
+            worker.close()
 
     @patch("processing.FaceEngine")
     def test_device_failure_returns_to_cpu(self, engine):

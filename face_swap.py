@@ -1,5 +1,6 @@
 """Offline face detection, landmark alignment and portrait blending."""
 
+from dataclasses import dataclass
 from time import monotonic
 
 import cv2
@@ -65,6 +66,29 @@ def rgb_pixels(image: QImage) -> np.ndarray:
     rgb = image.convertToFormat(QImage.Format.Format_RGB888)
     rows = np.frombuffer(rgb.constBits(), np.uint8).reshape(rgb.height(), rgb.bytesPerLine())
     return rows[:, :rgb.width() * 3].reshape(rgb.height(), rgb.width(), 3).copy()
+
+
+@dataclass
+class TrackedFrame:
+    """A snapshot for compositing without touching the active tracker."""
+
+    original: QImage
+    pixels: np.ndarray
+    points: np.ndarray
+    prediction: Prediction
+    pose: Pose
+    previous: Prediction | None
+    mix: float
+    depth: np.ndarray
+    status: str
+
+    def render(self) -> tuple[QImage, str]:
+        if not blend_face(self.pixels, self.points, self.prediction, self.pose,
+                          self.previous, self.mix, self.depth):
+            return self.original, "Reacquiring face"
+        h, w = self.pixels.shape[:2]
+        result = QImage(self.pixels.data, w, h, self.pixels.strides[0], QImage.Format.Format_RGB888)
+        return result.copy(), self.status
 
 
 class FaceEngine:
@@ -268,15 +292,15 @@ class FaceEngine:
         # Locate the synthesized features themselves. Their positions can
         # differ from the webcam's, even in the same aligned crop.
         # Sample the enhanced texture directly. Transform pixel centers back
-        # to the same 128 px coordinate system as the lighting and warp.
-        ratio = fresh.pixels.shape[0] / 128
+        # to the same native coordinate system as the lighting and warp.
+        ratio = fresh.pixels.shape[0] / fresh.size
         box = tracking_box((fresh.points + 0.5) * ratio - 0.5)
         generated = self._mesh(fresh.pixels, box)
         if generated is not None and abs(fresh.pose.yaw) < 60 and abs(fresh.pose.pitch) < 48:
             features = (generated[:, :2] + 0.5) / ratio - 0.5
             # A failed landmark fit on an enhanced texture must not drag
             # the eye or mouth to the wrong location for a whole prediction.
-            errors = np.linalg.norm(features[ANCHORS] - fresh.points[ANCHORS], axis=1)
+            errors = np.linalg.norm(features[ANCHORS] - fresh.points[ANCHORS], axis=1) * (128 / fresh.size)
             if np.median(errors) < 7 and errors.max() < 18:
                 fresh.points = expression_points(fresh.points, features)
         # A slow prediction belongs to the view that requested it. It can be
@@ -297,9 +321,10 @@ class FaceEngine:
             if source.pose.distance(other) + 12 < distance:
                 if self._opposite is None or self._opposite[0] is not source:
                     self._opposite = source, Prediction(
-                        cv2.flip(source.pixels, 1), reflect(source.points, 128),
+                        cv2.flip(source.pixels, 1), reflect(source.points, source.size),
                         cv2.flip(source.lighting, 1), Pose(-source.pose.yaw, source.pose.pitch),
                         None if source.support is None else cv2.flip(source.support, 1),
+                        None if source.mask is None else cv2.flip(source.mask, 1),
                     )
                 best = self._opposite[1]
                 distance = best.pose.distance(pose)
@@ -319,6 +344,11 @@ class FaceEngine:
 
     def apply(self, image: QImage, portrait: Portrait,
               coverage: str = DEFAULT_COVERAGE) -> tuple[QImage, str]:
+        frame = self.track_frame(image, portrait, coverage)
+        return frame.render() if isinstance(frame, TrackedFrame) else frame
+
+    def track_frame(self, image: QImage, portrait: Portrait,
+                    coverage: str) -> TrackedFrame | tuple[QImage, str]:
         pixels = rgb_pixels(image)
         if self._portrait is not portrait or monotonic() - self._last_seen > VIEW_RETENTION_SECONDS:
             self.reset()
@@ -362,14 +392,11 @@ class FaceEngine:
         if elapsed_ms >= PREDICTION_FADE_MS:
             self._transition = None
         mix = min(1.0, elapsed_ms / max(1, PREDICTION_FADE_MS))
-        if not blend_face(pixels, points, prediction, pose, self._transition, mix, mesh[:, 2]):
-            return image, "Reacquiring face"
-        result = QImage(pixels.data, image.width(), image.height(), pixels.strides[0],
-                        QImage.Format.Format_RGB888)
         status = "Face swap active"
         if coverage != "Face" and (not self.appearance.enabled or portrait.parts is None):
             status = "Face only"
-        return result.copy(), status
+        return TrackedFrame(image, pixels, points, prediction, pose, self._transition,
+                            mix, mesh[:, 2], status)
 
 
 def faces_forward(points: np.ndarray, margin: float = 0.18) -> bool:
@@ -406,7 +433,7 @@ def _radial_basis(points: np.ndarray, centers: np.ndarray) -> np.ndarray:
 
 
 def _sampling_map(
-    target: np.ndarray, source: np.ndarray, size: tuple[int, int]
+    target: np.ndarray, source: np.ndarray, size: tuple[int, int], source_size: int = 128,
 ) -> np.ndarray | None:
     """Bound the local expression warp relative to rigid head motion."""
     # Normalize both axes equally, including when a cheek is off screen.
@@ -429,7 +456,7 @@ def _sampling_map(
     rotation = np.float32([[x @ u + y @ v, x @ v - y @ u],
                            [y @ u - x @ v, x @ u + y @ v]]) / norm
     unit = np.linalg.norm(rotation[0])
-    if not 35 < unit < 180:
+    if not 0.27 < unit / source_size < 1.41:
         return None
     offsets = source[ANCHORS] - ((centers - origin) @ rotation + destination)
     lengths = np.linalg.norm(offsets, axis=1, keepdims=True) / unit
@@ -635,7 +662,7 @@ def _render_view(
     # projection of the visible surface. Blend the coordinates only where
     # both maps have valid samples.
     amount = float(np.clip((distance - MAX_POSE_DIFFERENCE + 16) / 16, 0, 1))
-    mapping = _sampling_map(local, prediction.points, size) if amount < 1 else None
+    mapping = _sampling_map(local, prediction.points, size, prediction.size) if amount < 1 else None
     visibility = None
     if amount > 0 or mapping is None:
         surface = surface_map(local, prediction.points, size, depth)
@@ -653,21 +680,20 @@ def _render_view(
         return None
     # Leave sampling headroom for the final warp. Only prefilter when the
     # camera face is much smaller than the enhanced texture.
-    texture = prediction.pixels
-    edge = max(128, round(np.linalg.norm(local[10] - local[152]) * 2.1))
-    if edge < texture.shape[0]:
-        texture = cv2.resize(texture, (edge, edge), interpolation=cv2.INTER_AREA)
-    ratio = texture.shape[0] / 128
-    warped = _warp(texture, (mapping + 0.5) * ratio - 0.5)
+    texture = prediction.texture(round(np.linalg.norm(local[10] - local[152]) * 2.1))
+    ratio = texture.shape[0] / prediction.size
+    warped = _warp(texture, mapping if ratio == 1 else (mapping + 0.5) * ratio - 0.5)
     lighting_map = cv2.resize(mapping, (32, 32), interpolation=cv2.INTER_AREA)
     lighting = _warp(prediction.lighting, lighting_map)
     opacity, interior = _face_masks(local, prediction.points, region.shape[:2])
     # Fade at the edge of the predicted crop and as the view becomes too old
     # for this angle. Never extend a strip of edge pixels across the face.
-    border = np.minimum(mapping, 127 - mapping)
-    valid = _smoothstep((np.minimum(border[:, :, 0], border[:, :, 1]) - 1) / 6)
+    border = np.minimum(mapping, prediction.size - 1 - mapping)
+    valid = _smoothstep((np.minimum(border[:, :, 0], border[:, :, 1]) - 1) / (prediction.size * 0.047))
     if prediction.support is not None:
         valid *= cv2.remap(prediction.support, mapping, None, cv2.INTER_LINEAR)
+    if prediction.mask is not None:
+        valid *= cv2.remap(prediction.mask, mapping, None, cv2.INTER_LINEAR)
     if visibility is not None:
         valid *= visibility
     opacity *= valid

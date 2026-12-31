@@ -6,9 +6,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.request import urlopen
 
-import numpy as np
-
-from config import ENHANCE_FACE, MODEL_DIR
+from config import ENHANCE_FACE, MODEL_DIR, SWAP_MODEL
 
 
 FACEFUSION = "https://huggingface.co/facefusion/models-3.0.0/resolve/728b9659bd9691bf32cbf7f61af478d94b7ba81e"
@@ -32,9 +30,10 @@ MODELS = {
         f"{FACEFUSION}/arcface_w600k_r50.onnx",
         "f1f79dc3b0b79a69f94799af1fffebff09fbd78fd96a275fd8f0cbbea23270d1",
     ),
-    "inswapper_128.onnx": (
-        f"{FACEFUSION}/inswapper_128.onnx",
-        "a290273ed497312095dac48cdef20feec9d5208298223dd01288ab202b54bea7",
+    SWAP_MODEL: (
+        "https://huggingface.co/facefusion/models-3.3.0/resolve/"
+        "6271ab1c4619ceb2e534d65e0ec973f22a9aec38/hyperswap_1a_256.onnx",
+        "c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add",
     ),
     "realesr-general-x4v3.onnx": (
         "https://huggingface.co/vlad-grig/realesr-general-x4v3-onnx/resolve/"
@@ -73,20 +72,6 @@ def main() -> None:
             continue
         install(MODEL_DIR / name, url, digest)
 
-    # Byte offset of the final ONNX initializer's raw_data in the exact
-    # SHA-256-verified InSwapper file above. Avoid loading a second 555 MB graph.
-    matrix = np.fromfile(
-        MODEL_DIR / "inswapper_128.onnx", dtype="<f4", count=512 * 512, offset=554244425
-    ).reshape(512, 512)
-    projection = MODEL_DIR / "inswapper_projection.npy"
-    if projection.exists():
-        if not np.array_equal(matrix, np.load(projection, allow_pickle=False)):
-            raise ValueError(f"Unexpected projection in {projection}. Check the file before retrying.")
-    else:
-        with NamedTemporaryFile(dir=MODEL_DIR, suffix=".part", delete=False) as stream:
-            temporary = Path(stream.name)
-            np.save(stream, matrix, allow_pickle=False)
-        temporary.replace(projection)
     print("Local models verified.")
 
 

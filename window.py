@@ -1,5 +1,7 @@
 """Main window that connects local capture to the two preview panels."""
 
+from time import monotonic
+
 from PySide6.QtCore import QByteArray, QPointF, QSignalBlocker, QSize, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QMediaDevices
@@ -119,6 +121,9 @@ class MainWindow(QMainWindow):
         self._coverage.currentTextChanged.connect(self.reference_panel.show_guidance)
         self._generation = 0
         self._processing = False
+        self._ai_started = 0.0
+        self._ai_count = 0
+        self._ai_rate = ""
         self._latest_image: QImage | None = None
         self._thread = QThread(self)
         self._worker = FaceWorker()
@@ -132,6 +137,7 @@ class MainWindow(QMainWindow):
         self._worker.checked.connect(self.reference_panel.finish_check)
         self.reference_panel.changed.connect(self._reset_swap)
         self.process_requested.connect(self._worker.process)
+        self._worker.ready.connect(self._request_latest)
         self._worker.processed.connect(self._display_result)
         QApplication.instance().aboutToQuit.connect(self._shutdown)
         self._assemble()
@@ -277,8 +283,8 @@ class MainWindow(QMainWindow):
             self._processing = True
             self.process_requested.emit(self._generation, image, portrait, self._coverage.currentText())
 
-    @Slot(int, QImage, str)
-    def _display_result(self, generation: int, image: QImage, status: str) -> None:
+    @Slot()
+    def _request_latest(self) -> None:
         if self._latest_image is None:
             self._processing = False
         else:
@@ -287,14 +293,36 @@ class MainWindow(QMainWindow):
                 self._coverage.currentText(),
             )
             self._latest_image = None
+
+    @Slot(int, QImage, str)
+    def _display_result(self, generation: int, image: QImage, status: str) -> None:
         if generation != self._generation or self._active_device_id is None:
             return
+        if status in ("Face swap active", "Face only"):
+            now = monotonic()
+            if not self._ai_started:
+                self._ai_started = now
+            else:
+                self._ai_count += 1
+                elapsed = now - self._ai_started
+                if elapsed >= 1:
+                    self._ai_rate = f" · {self._ai_count / elapsed:.1f} FPS"
+                    self._ai_started, self._ai_count = now, 0
+            status += self._ai_rate
+        else:
+            self._reset_ai_fps()
         self._ai.set_badge(status)
         self._ai.show_frame(QPixmap.fromImage(image))
+
+    def _reset_ai_fps(self) -> None:
+        self._ai_started = 0.0
+        self._ai_count = 0
+        self._ai_rate = ""
 
     @Slot()
     def _reset_swap(self) -> None:
         # Ignore any result still in flight from an older photo or camera session.
+        self._reset_ai_fps()
         self._generation += 1
         self._latest_image = None
         self.reset_requested.emit()

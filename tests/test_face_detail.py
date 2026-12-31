@@ -37,6 +37,24 @@ def landmarks() -> np.ndarray:
 
 
 class FaceDetailTests(unittest.TestCase):
+    def test_native_256_warp_samples_both_halves_and_respects_generator_mask(self):
+        live = np.full((200, 200, 3), 120, np.uint8)
+        points = landmarks()
+        pose = Pose(0, 0)
+        lighting, aligned, support = aligned_face(live, points, 256, pose)
+        pixels = np.full_like(lighting, 75)
+        pixels[:, 128:] = 170
+        prediction = Prediction(pixels, aligned, lighting, pose, support)
+        result = live.copy()
+        self.assertTrue(blend_face(result, points, prediction, pose))
+        self.assertLess(result[100, 75, 0], 95)
+        self.assertGreater(result[100, 125, 0], 150)
+        prediction.mask = np.ones((256, 256), np.float32)
+        prediction.mask[:, 128:] = 0
+        result = live.copy()
+        self.assertTrue(blend_face(result, points, prediction, pose))
+        np.testing.assert_array_equal(result[100, 125], live[100, 125])
+
     def test_reducing_a_large_face_averages_detail_without_pixel_phase_flicker(self):
         # Single point sampling turns alternating fine lines into a solid
         # dark or light patch depending on a one-pixel camera movement.

@@ -3,7 +3,7 @@
 from pathlib import Path
 
 APP_NAME = "AI Face Camera"
-APP_VERSION = "0.1.8"
+APP_VERSION = "0.1.9"
 
 # Window dimensions in Qt's device-independent pixels.
 WINDOW_SIZE = (1120, 740)
@@ -30,6 +30,10 @@ MIN_REFERENCE_FACE_WIDTH = 80
 
 # Local ONNX models. Neither the camera nor the photo requires a network connection.
 MODEL_DIR = Path(__file__).resolve().parent / "models"
+# The generator and its alignment are a matched pair. The ONNX input and
+# output are both 256 x 256, independent of the camera and panel dimensions.
+SWAP_MODEL = "hyperswap_1a_256.onnx"
+SWAP_SIZE = 256
 # Detection uses a square input. Use multiples of 32. Smaller inputs reduce CPU load.
 LIVE_DETECTION_SIZE = 320
 PHOTO_DETECTION_SIZE = 640
@@ -76,9 +80,14 @@ DETECTION_INTERVAL = 5  # processed frames
 # Fraction of small landmark changes to accept per frame. Lower values steady
 # the image. Head movement, speech and blinks can still update immediately.
 TRACKING_RESPONSE = 0.18  # 0.05 to 1.0
-# Use the local Real-ESRGAN model for a 512 px face crop when available.
+# Use local Real-ESRGAN to refine the 256 px face at 1024 px when available.
 ENHANCE_FACE = True
 ENHANCER_FILE = MODEL_DIR / "realesr-general-x4v3.onnx"
+# Blend fine detail with the native model to avoid drawing artificial hair.
+ENHANCEMENT_STRENGTH = 0.55  # 0 to 1
+# Reuse the full-quality texture only for nearly identical aligned inputs.
+# Set to False to run every available neural update, even on still frames.
+REUSE_STABLE_TEXTURE = True
 # Detail controls for the AI preview only (0 to 1). Lower these if your
 # camera has noticeable low-light noise or its own sharpening filter.
 FACE_SHARPNESS = 0.35  # Local contrast on generated features.
