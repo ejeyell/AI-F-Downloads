@@ -3,7 +3,7 @@
 from time import monotonic
 
 from PySide6.QtCore import QByteArray, QPointF, QSignalBlocker, QSize, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QImage, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QMediaDevices
 from PySide6.QtWidgets import (
     QApplication,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QSizePolicy,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
@@ -32,11 +33,17 @@ from reference import ReferencePanel
 
 
 class SelectionBox(QComboBox):
+    def __init__(self) -> None:
+        super().__init__()
+        # The native menu delegate can override the selected background
+        # while retaining our dark text. Paint both with the Qt stylesheet.
+        self.setItemDelegate(QStyledItemDelegate(self))
+
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor("#c1cfea" if self.isEnabled() else "#758299"), 1.5))
+        painter.setPen(QPen(self.palette().buttonText().color(), 1.5))
         x, y = self.width() - 14, self.height() / 2
         painter.drawPolyline([QPointF(x - 4, y - 2), QPointF(x, y + 2), QPointF(x + 4, y - 2)])
         painter.end()
@@ -114,7 +121,7 @@ class MainWindow(QMainWindow):
         self._stop_button.clicked.connect(self.stop_camera)
 
         self._original = PreviewPanel("Original camera", "— FPS", show_resolution=True)
-        self._ai = PreviewPanel("AI camera", "Choose a photo")
+        self._ai = PreviewPanel("AI camera", "Choose a photo", portrait=True)
         self._coverage = SelectionBox()
         for name, hint in (
             ("Face", "Swap facial features only."),
@@ -166,7 +173,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(15)
 
         logo = QLabel()
-        logo.setPixmap(camera_icon(40, "#ffffff", "#315ad0"))
+        logo.setPixmap(camera_icon(40, density=self.devicePixelRatioF()))
         title = QLabel(APP_NAME, objectName="appTitle")
         header = QHBoxLayout()
         header.setSpacing(11)

@@ -1,7 +1,7 @@
 <h1>NOTE: Not perfect due to lack of GPU power</h1>
 
 <hr>
-# AI Face Camera 0.1.12
+# AI Face Camera 0.1.13
 
 note: This application is fully built by AI
 
@@ -9,6 +9,7 @@ note: This application is fully built by AI
 
 | Version | Highlights | Download |
 | --- | --- | --- |
+| 0.1.13 | Monochrome theme, matching icon and clearer controls. Both previews and the reference photo stay in color. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.13/AI-Face-Camera-0.1.13-Windows-x64.zip) |
 | 0.1.12 | Classic HyperSwap from v0.1.9 is back by default. Switch to native 512 SimSwap in the same session. Improved lighting, edge blending and tracking during fast turns. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.12/AI-Face-Camera-0.1.12-Windows-x64.zip) |
 | 0.1.10 | Native 512 x 512 SimSwap, improved skin tone matching, more responsive eyes and lips, and Face coverage by default. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.10/AI-Face-Camera-0.1.10-Windows-x64.zip) |
 | 0.1.9 | Native 256 x 256 HyperSwap, faster previews and a separate AI FPS counter. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.9/AI-Face-Camera-0.1.9-Windows-x64.zip) |
@@ -17,7 +18,7 @@ note: This application is fully built by AI
 | 0.1.6 | Better face blending, GPU selection, profile and tilt tracking, lighting correction, and Head and Person coverage. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.6/AI-Face-Camera-0.1.6-Windows-x64.zip) |
 | 0.1.5 | Sharper previews and improved live eye, lip and nose tracking. | [Windows x64 ZIP](https://github.com/ejeyell/AI-F-Downloads/releases/download/v0.1.5/AI-Face-Camera-0.1.5-Windows-x64.zip) |
 
-On Windows 10 or 11 x64, extract the entire ZIP to a writable folder and double-click **Run AI Face Camera.cmd**. Keep each version in its own folder. First run needs internet and sets up a folder-local Python 3.11 environment, libraries, and about 865 MB of model weights for 0.1.12. It uses an installed 64-bit Python 3.11 when available. If Windows blocks the automatically downloaded runtime, install [Python 3.11 for Windows](https://www.python.org/downloads/windows/) with the Python launcher enabled and retry. Later launches work offline. See the model terms below before use.
+On Windows 10 or 11 x64, extract the entire ZIP to a writable folder and double-click **Run AI Face Camera.cmd**. Keep each version in its own folder. First run needs internet and sets up a folder-local Python 3.11 environment, libraries, and about 865 MB of model weights for 0.1.13. It uses an installed 64-bit Python 3.11 when available. If Windows blocks the automatically downloaded runtime, install [Python 3.11 for Windows](https://www.python.org/downloads/windows/) with the Python launcher enabled and retry. Later launches work offline. See the model terms below before use.
 
 The same launcher works from an extracted GitHub source ZIP. To repair the installation, run `"Run AI Face Camera.cmd" --setup` from the extracted folder.
 
@@ -107,7 +108,9 @@ Raise `REFERENCE_LIKENESS` toward 1 to preserve more reference proportions. Lowe
 
 ## Updating
 
-Version 0.1.12 can use models from v0.1.9 and v0.1.10 together. If only one is installed, the app selects it automatically and disables the missing option. The camera never downloads models.
+Version 0.1.13 adds a dark monochrome interface and a matching camera icon. The original camera, AI preview and reference photo keep their colors. The models and dependencies are unchanged from 0.1.12.
+
+The app can use models from v0.1.9 and v0.1.10 together. If only one is installed, the app selects it automatically and disables the missing option. The camera never downloads models.
 
 To add a missing model in a source checkout, close the app, review the model terms and run `.\.venv\Scripts\python.exe .\setup_models.py`. Setup verifies the existing files and downloads missing ones. Classic needs about 403 MB and SimSwap with its identity converter needs about 261 MB.
 

@@ -3,7 +3,7 @@
 from pathlib import Path
 
 APP_NAME = "AI Face Camera"
-APP_VERSION = "0.1.12"
+APP_VERSION = "0.1.13"
 
 # Window dimensions in Qt's device-independent pixels.
 WINDOW_SIZE = (1120, 740)
